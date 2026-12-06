@@ -30,9 +30,10 @@ Prior art:
     egress:
       project: shop          # required: the KV key and ce-source
       subject_prefix: decree # default
+      machines: [fulfil]     # optional; every machine when absent
   ```
 
-- **Subjects.** decree-go subscribes to every machine's events. Each `event` notification is published to `<subject_prefix>.runs.<machine>.<run>.<event type>`.
+- **Subjects.** decree-go subscribes with `machines` when it is set, else to every machine's events. A machine named there that the project lacks is a config error. Each `event` notification is published to `<subject_prefix>.runs.<machine>.<run>.<event type>`.
   - `<machine>` is the notification's `machine`, the root run's machine.
   - `<run>` is the run id with each `.` written as `_`. A run id never holds `_`, so the mapping is reversible, and the id stays one subject token.
 - **Headers and payload.**
@@ -79,3 +80,7 @@ Prior art:
 - **Given** the egress NATS connection blocked
   **When** an HTTP or NATS `emit` arrives
   **Then** it is answered as usual
+
+- **Given** `machines: [fulfil]`, and the stub sending events of a `fulfil` run and a `notify` run
+  **When** egress runs
+  **Then** its subscribe names `fulfil`, and only the `fulfil` run's events are published

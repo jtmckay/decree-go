@@ -14,7 +14,7 @@ Prior art: order 06's packaging and end-to-end test.
 - **Compose example.** `example/compose.yml` runs three containers:
   - `nats`, with JetStream and a stream covering the ingress and egress subjects;
   - `decree`, running `decree install && decree daemon`;
-  - `decree-go`, with HTTP, a NATS `emit` endpoint, a NATS reply endpoint, egress and MCP configured.
+  - `decree-go`, with HTTP, a NATS `emit` endpoint, egress and MCP configured.
 
   `decree` and `decree-go` share `.decree/` on a local volume under one uid/gid. The example's machine sets `queue:`.
 - **End-to-end test.** The test uses the real `decree` (0.6.3 or newer) and an in-process `nats-server`. It is skipped, saying why, when `decree` is not on `PATH`, like order 06's. It shows:

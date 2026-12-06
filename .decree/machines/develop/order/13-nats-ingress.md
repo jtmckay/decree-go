@@ -55,15 +55,12 @@ Prior art:
   - `-32603`, or the socket down: `Nak` with backoff, and nothing more is fetched until reconnected.
 - **Params from subject tokens.** A param taken from a subject token must declare a `pattern`. Config validation rejects one without a pattern, and a token that does not match is treated as `-32602`.
 - **Trace context.** `traceparent`/`tracestate` NATS headers become the emit's trace context.
-- **Replies.** A `reply` endpoint may take a NATS source with a concrete subject (for example `decree.reply.deploy`). Its payload is `{ "to": "<wait id>", "event": "<option>", "note": "…" }`.
-  - Validation rejects a reply subject with a wildcard.
-  - On `-32602`, a redelivered message (`NumDelivered > 1`) is `Term`ed and logged at info, because the first delivery most likely landed; a first delivery is logged as an error.
 - **Reload.** A config reload starts consumers for added NATS endpoints, stops those for removed ones, and applies changed params and patterns. A change to the `nats:` connection block applies only on restart, with a warning, as for `listen`.
 - **Shutdown.** On SIGTERM, decree-go stops fetching, waits for the emits already sent (up to the 10 s socket timeout), and acks those that got an id. It then exits, and JetStream redelivers anything left unacked.
 - **Health and logs.**
   - `/healthz` lists the NATS connection as a dependency.
   - Logs name the endpoint's stream and consumer, never a subject token, header value or body, as SPEC §9 names the route pattern and never the path.
-- **Docs.** SPEC.md gains a section on NATS ingress, covering the config, the flow, the error table, and the injection rule for subject tokens. It also states that the NATS account's publish permissions are the only guard on who may send to an ingress or reply subject. The README shows a permission block that allows one service to publish to one reply subject. `decree-go.schema.json`, the OpenAPI exclusions and SPEC §13 match.
+- **Docs.** SPEC.md gains a section on NATS ingress, covering the config, the flow, the error table, and the injection rule for subject tokens. It also states that the NATS account's publish permissions are the only guard on who may send to an ingress subject. The README shows a permission block that allows one service to publish to one ingress subject. Only `emit` endpoints take a NATS source; a `reply` endpoint with one is a config error. `decree-go.schema.json`, the OpenAPI exclusions and SPEC §13 match.
 
 ## Constraints
 
@@ -104,6 +101,6 @@ Prior art:
   **When** it receives SIGTERM
   **Then** it fetches nothing more, acks the emits that got an id, and exits 0
 
-- **Given** a param `from: subject_token` with no `pattern`, or a NATS reply endpoint with a wildcard subject
+- **Given** a param `from: subject_token` with no `pattern`, or a `reply` endpoint with a `nats:` source
   **When** `decree-go -check` runs
   **Then** it exits 1 and names each error
