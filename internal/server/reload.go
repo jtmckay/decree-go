@@ -164,6 +164,7 @@ func (l *Live) Reload() error {
 	}
 
 	old := l.cur.Load()
+	serving = l.servedMCP(serving, old)
 	next, err := newServer(serving, old.budgets, old.opts)
 	if err != nil {
 		return l.fail(err)
@@ -182,6 +183,7 @@ func (l *Live) Reload() error {
 	}
 	old.budgets.setLimits(serving.Limits)
 	l.cur.Store(next)
+	next.activateMCP()
 
 	l.last = c
 	l.loadedAt = time.Now()
@@ -190,6 +192,31 @@ func (l *Live) Reload() error {
 	next.LogRoutes()
 	l.warnRestartOnly(c)
 	return nil
+}
+
+// servedMCP is c with the mcp: block that serves: the MCP endpoint
+// stays at the startup config's mcp.path until a restart, and an mcp:
+// block added or removed takes effect only on restart (SPEC.md §17),
+// so a removed one keeps the block that serves now. Its secret and
+// reply machines, and the tools, follow the reload.
+func (l *Live) servedMCP(c *config.Config, old *Server) *config.Config {
+	b := l.boot.MCP
+	if (b == nil) == (c.MCP == nil) && (b == nil || b.Path == c.MCP.Path) {
+		return c
+	}
+	cp := *c
+	switch {
+	case b == nil:
+		cp.MCP = nil
+	case c.MCP == nil:
+		served := *old.servingMCP
+		cp.MCP = &served
+	default:
+		m := *c.MCP
+		m.Path = b.Path
+		cp.MCP = &m
+	}
+	return &cp
 }
 
 // fail records and logs every error of a failed reload.
@@ -220,6 +247,8 @@ func (l *Live) warnRestartOnly(c *config.Config) {
 		{"daemon.interval", c.Daemon.Interval != b.Daemon.Interval},
 		{"nats", !reflect.DeepEqual(natsConn(c.NATS), natsConn(b.NATS))},
 		{"nats.egress", !reflect.DeepEqual(natsEgress(c.NATS), natsEgress(b.NATS))},
+		{"mcp", (c.MCP == nil) != (b.MCP == nil)},
+		{"mcp.path", c.MCP != nil && b.MCP != nil && c.MCP.Path != b.MCP.Path},
 	} {
 		if k.changed {
 			l.Logger.Warn("config key changed; it takes effect only on restart", "key", k.key)

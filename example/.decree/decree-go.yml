@@ -82,3 +82,14 @@ endpoints:
 #   - nats: { subject: decree.read.leases }
 #     action: read
 #     read: { machine: gpu_lease, path: status/leases }
+
+# An agent over MCP (SPEC.md §17): a tool per emit endpoint above,
+# run_status, and decree://runs/<id> to subscribe to, on its own secret,
+# DECREE_GO_MCP_SECRET. Add the top-level block
+#
+# mcp: {}
+#
+# and, only to let a model answer runs of a machine waiting in a reply
+# state (often a person's approval), name it:
+#
+# mcp: { reply_machines: [review] }

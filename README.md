@@ -1,6 +1,6 @@
 # decree-go
 
-decree-go is the HTTP and NATS front door of a [decree](https://github.com/jtmckay/decree) 0.6.3 project. Endpoints defined in one YAML file turn authenticated `POST`s into decree messages, always handed to the running daemon over its socket, `.decree/daemon.sock`, so ids, durable writes, validation of the machine and its typed `params`, idempotency keys, queue bounds and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through the socket's `reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status, or answer one run's status. An endpoint can also take its messages from a NATS JetStream consumer, and a `status` or `read` endpoint can answer NATS requests ([below](#nats-ingress)). It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
+decree-go is the HTTP and NATS front door of a [decree](https://github.com/jtmckay/decree) 0.6.3 project. Endpoints defined in one YAML file turn authenticated `POST`s into decree messages, always handed to the running daemon over its socket, `.decree/daemon.sock`, so ids, durable writes, validation of the machine and its typed `params`, idempotency keys, queue bounds and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through the socket's `reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status, or answer one run's status. An endpoint can also take its messages from a NATS JetStream consumer, and a `status` or `read` endpoint can answer NATS requests ([below](#nats-ingress)). An agent can do the same through the Model Context Protocol ([below](#mcp)). It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
 
 ## Install
 
@@ -264,11 +264,44 @@ or, as a stream definition (`nats stream add --config decree-runs.json`):
 - **Falling behind.** When decree-go falls more than 1024 events behind, decree ends the stream with `events.overflow`, and decree-go subscribes again from its cursor. When pruning removed events before they were published, it logs a warning.
 - `nats.egress` takes effect only on restart.
 
+## MCP
+
+An agent without a shell, or without access to the project, can start decree work, follow it, and answer a run that waits for it, over the [Model Context Protocol](https://modelcontextprotocol.io), on decree-go's own HTTP server and behind the same TLS proxy ([SPEC.md §17](SPEC.md#17-mcp)):
+
+```yaml
+mcp:
+  path: /mcp                       # default
+  secret_env: DECREE_GO_MCP_SECRET # default
+  reply_machines: [review]         # empty by default: no reply tools
+```
+
+- **Tools:** one per HTTP `emit` endpoint, named after its path (`/notify/{title}` is `notify__title`), whose input is the endpoint's path parameters (typed from the machine's `data` when a parameter is a param's whole value), `body` and `idempotency_key`; it may do no more than `POST` to the endpoint, and draws from the same credit gate. `run_status { id }`, always. And `reply_<machine> { to, event, note? }`, only for the machines in `reply_machines`.
+- **A tool error says whether to retry:** `"code": -32001` (`"retry": true`) for a full queue or no daemon, `-32602` (`"retry": false`) for arguments or a call decree refused. An emit that times out may have queued the message: call again with the same `idempotency_key`.
+- **Resources:** each file in `.decree/attention/` (what waits for a person, and the question it asks) at `decree://attention/<name>`, and each run's status at `decree://runs/<id>`. Subscribe to a run's resource to be told of each of its events, such as its `run_finished`.
+- **The reply allowlist is the only guard on approvals.** A `reply` state is often a person's approval, and nothing in decree stops a model from answering it, so `reply_machines` is empty by default. `reply_review` answers only runs of `review`: decree-go checks the run's machine with `decree status` first, and refuses any other run, or an unknown one, with the same message.
+- **Auth:** `Authorization: Bearer <secret>` from `secret_env` on every request, checked before the rate budgets, as for an endpoint. The MCP secret reaches every emit endpoint's machine, so give it its own. OAuth is out of scope.
+- The tools follow a config reload, and a connected client is told the list changed; `mcp.path` changes only on restart.
+
+A client configuration, such as Claude Code's `.mcp.json`, with the secret from the environment:
+
+```json
+{
+  "mcpServers": {
+    "decree": {
+      "type": "http",
+      "url": "https://decree.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${DECREE_GO_MCP_SECRET}" }
+    }
+  }
+}
+```
+
 ## Environment
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `DECREE_GO_SECRET` | | The default bearer secret, at least 32 characters. Its name is the config's `secret_env`. |
+| `DECREE_GO_MCP_SECRET` | | The MCP endpoint's bearer secret, at least 32 characters, when the config has an `mcp:` block. Its name is `mcp.secret_env`. |
 | `DECREE_GO_LISTEN` | `0.0.0.0:8801` in the image | Overrides `listen` when set. |
 | `DECREE_GO_OPENAPI` | `false` | `true` serves `GET /openapi.json`; `false` does not. Any other value stops decree-go from starting. Read at startup. |
 
@@ -278,6 +311,7 @@ decree's [SECURITY.md](https://github.com/jtmckay/decree/blob/main/SECURITY.md) 
 
 - **Secrets** come only from the environment and are at least 32 characters. Generate one with `openssl rand -hex 32`. Give an endpoint that reaches a powerful machine its own `secret_env`.
 - **Approvals get their own secret.** Answering a run's question, such as an approval, deserves its own secret: give each `action: reply` endpoint its own `secret_env`, as the example config's `/approve/{wait_id}` does, so a caller that may queue messages cannot also approve them.
+- **MCP answers approvals only for the machines you list.** `mcp.reply_machines` is empty by default; each `reply_<machine>` tool answers only runs of that machine. The MCP secret reaches every emit endpoint's machine: give it its own ([SPEC.md §17](SPEC.md#17-mcp)).
 - **Listen on localhost:** publish the container's port on `127.0.0.1` (as above), or keep it on a Compose network, and expose the service only through a TLS reverse proxy, such as Caddy; decree-go does no TLS.
 - **Path parameters reach decree only as JSON values** of the socket's `emit` params, converted to their data's type, or `reply`'s `to` and `event`: no shell, and restricted by their pattern (rejected, never repaired). A body reaches decree only as the message body, never read as frontmatter; a note only as `reply`'s `note`.
 - **No endpoint can choose the machine:** `message.machine` and `read.machine` are fixed in the config, and a placeholder is not allowed there.

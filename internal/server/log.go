@@ -100,3 +100,15 @@ func (s *Server) LogRoutes() {
 		s.Logger.Info("route", "method", http.MethodGet, "route", p, "reserved", true)
 	}
 }
+
+// Unwrap is the ResponseWriter it wraps, so http.ResponseController
+// reaches its Flush: the MCP endpoint streams server-sent events.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Flush sends what was written so far, when the wrapped writer can.
+func (w *statusWriter) Flush() {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	http.NewResponseController(w.ResponseWriter).Flush()
+}

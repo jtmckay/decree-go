@@ -165,6 +165,34 @@
         ]
       }
     },
+    "mcp": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Serves the Model Context Protocol, over the Streamable HTTP transport, at `path` on decree-go's HTTP server (SPEC.md §17): one tool per HTTP emit endpoint, `run_status`, a `reply_<machine>` tool per entry of `reply_machines`, the files of .decree/attention/ and each run's status as resources. Behind its own bearer secret and the same rate budgets as every endpoint. `mcp: {}` serves it with the defaults. Adding or removing the block takes effect only on restart, with a warning.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^/[A-Za-z0-9._\\-/]+$",
+          "default": "/mcp",
+          "description": "Where the MCP endpoint is served: POST, GET and DELETE. No {name} parameters; it must not conflict with an endpoint, /healthz or /openapi.json. A change takes effect only on restart, with a warning."
+        },
+        "secret_env": {
+          "$ref": "#/$defs/envName",
+          "default": "DECREE_GO_MCP_SECRET",
+          "description": "The environment variable holding the MCP endpoint's bearer secret, at least 32 characters. Give it its own: it reaches every emit endpoint's machine."
+        },
+        "reply_machines": {
+          "type": "array",
+          "uniqueItems": true,
+          "default": [],
+          "description": "The machines whose waiting runs a model may answer: one tool `reply_<machine>` each, which replies only to runs of that machine (checked with `decree status`). None by default. A reply state is often a person's approval, and nothing else stops a model from answering it: this list is the only guard.",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]+$"
+          }
+        }
+      }
+    },
     "endpoints": {
       "type": "array",
       "minItems": 1,

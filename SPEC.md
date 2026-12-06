@@ -8,6 +8,7 @@ decree-go is the HTTP front door of a [decree](https://github.com/jtmckay/decree
 - an endpoint can answer one run's status over `GET`: what `decree status <id> --format json` prints, unchanged ([§4](#4-handling-a-request));
 - an endpoint can instead take its messages from a NATS JetStream durable pull consumer, and emit or reply each through the same socket and credit gate, and a `status` or `read` endpoint can answer NATS requests ([§15](#15-nats-ingress));
 - it can publish every run event the daemon's socket streams to NATS JetStream, as CloudEvents, so any service can follow how its runs went ([§16](#16-nats-egress));
+- it can serve the Model Context Protocol on its HTTP server, so an agent starts work with a tool per `emit` endpoint, follows a run by subscribing to its resource, and answers a waiting run of the machines it is allowed ([§17](#17-mcp));
 - it keeps `decree daemon` running, so those messages are processed.
 
 It runs no work itself. decree runs the work.
@@ -47,7 +48,7 @@ client --POST /notify/backup--> decree-go --.decree/daemon.sock--> decree daemon
                                     +--- supervises (outside Docker) --+
 ```
 
-decree-go is one static Go binary (Go 1.26 or newer, which `github.com/nats-io/nats.go` needs; `net/http` path patterns came in 1.22). Its dependencies outside the standard library are `gopkg.in/yaml.v3` and, for NATS ingress, requests and egress ([§15](#15-nats-ingress), [§16](#16-nats-egress)), `github.com/nats-io/nats.go` (with its `nkeys`, and its `micro` services API); tests also run an in-process `github.com/nats-io/nats-server/v2`. It needs `decree` 0.6.3 or newer (found on `PATH` or at `decree:` in the config): validation runs it ([§3](#3-configuration-decree-goyml) step 7), a `status` endpoint runs `decree status <id> --format json`, read-only ([§4](#4-handling-a-request)), and, when `daemon.enabled`, decree-go supervises `decree daemon` ([§5](#5-the-daemon)). No other request runs `decree`.
+decree-go is one static Go binary (Go 1.26 or newer, which `github.com/nats-io/nats.go` needs; `net/http` path patterns came in 1.22). Its dependencies outside the standard library are `gopkg.in/yaml.v3` and, for NATS ingress, requests and egress ([§15](#15-nats-ingress), [§16](#16-nats-egress)), `github.com/nats-io/nats.go` (with its `nkeys`, and its `micro` services API); for MCP ([§17](#17-mcp)), `github.com/modelcontextprotocol/go-sdk`, with tool arguments validated by `github.com/santhosh-tekuri/jsonschema/v6`; tests also run an in-process `github.com/nats-io/nats-server/v2`. It needs `decree` 0.6.3 or newer (found on `PATH` or at `decree:` in the config): validation runs it ([§3](#3-configuration-decree-goyml) step 7), a `status` endpoint runs `decree status <id> --format json`, read-only ([§4](#4-handling-a-request)), as do MCP's `run_status`, run resources and `reply_<machine>` check ([§17](#17-mcp)), and, when `daemon.enabled`, decree-go supervises `decree daemon` ([§5](#5-the-daemon)). No other request runs `decree`.
 
 **The socket.** A running daemon serves `.decree/daemon.sock` (decree's `docs/reference/socket.md`; methods in its `schema/v1/openrpc.json`): JSON-RPC 2.0, one JSON object per line. decree-go keeps one connection to it for every write. When the connection drops, or the daemon is not there yet, it reconnects with backoff (100 ms, doubling to 5 s at most), and after each reconnect it renews its credit watch (`credits.watch` for every machine an `emit` endpoint names, HTTP or NATS, [§4](#4-handling-a-request)); a reload that names other machines renews it at once. A `credits.watch` that fails on a live connection (an error, or no answer in 10 s) is sent again with backoff (100 ms, doubling to 5 s) while the connection stays up; until it succeeds the gate holds no count, so every `emit` is refused, and the socket is connected but not **ready**. While not connected, `emit` and `reply` are `503`s and `/healthz` says so ([§7](#7-health-and-openapi)). The same client, and its credit gate, is the base of every front door decree-go has. NATS egress, which writes nothing, follows decree's events on a connection of its own ([§16](#16-nats-egress)).
 
@@ -141,11 +142,22 @@ endpoints:
 #   - nats: { subject: decree.read.leases }
 #     action: read
 #     read: { machine: gpu_lease, path: status/leases }
+
+# An agent over MCP (SPEC.md §17): a tool per emit endpoint above,
+# run_status, and decree://runs/<id> to subscribe to, on its own secret,
+# DECREE_GO_MCP_SECRET. Add the top-level block
+#
+# mcp: {}
+#
+# and, only to let a model answer runs of a machine waiting in a reply
+# state (often a person's approval), name it:
+#
+# mcp: { reply_machines: [review] }
 ```
 
 It is [`example/.decree/decree-go.yml`](example/.decree/decree-go.yml) in the repository, beside the `compose.yml` that runs it ([§11](#11-command-line-and-packaging)).
 
-An endpoint may take a `nats:` source in place of `path`; [§15](#15-nats-ingress) covers those keys, the top-level `nats:` block, and `status` and `read` endpoints answering NATS requests.
+An endpoint may take a `nats:` source in place of `path`; [§15](#15-nats-ingress) covers those keys, the top-level `nats:` block, and `status` and `read` endpoints answering NATS requests. The top-level `mcp:` block serves the Model Context Protocol ([§17](#17-mcp)).
 
 **Keys.** Every key is optional except `endpoints`, an `emit` endpoint's `message.machine`, a `reply` endpoint's `reply.to` and `reply.event`, a `read` endpoint's `read.machine`, an HTTP `status` endpoint's `status.run`, and a resolvable secret. The key of the removed built-in endpoints ([§13](#13-differences-from-existentials-decree-webhook)) is not accepted: it is a config error that names the endpoint `action` form. Durations use decree's format: a whole number and `s`, `m`, `h` or `d`.
 
@@ -161,6 +173,7 @@ An endpoint may take a `nats:` source in place of `path`; [§15](#15-nats-ingres
 | `limits.max_in_flight` | `64` | Emits in flight at once for a machine without a `queue` bound, whose credits are `null` ([§4](#4-handling-a-request)). Positive. |
 | `nats.url`, `nats.creds_env` or `nats.nkey_env`, `nats.tls_ca`, `nats.name` | none | The NATS connection of the NATS endpoints ([§15](#15-nats-ingress)); required when one exists. Restart only. |
 | `nats.egress` | none | `{ project, subject_prefix, machines }`: publish run events to JetStream ([§16](#16-nats-egress)). Restart only. |
+| `mcp.path`, `mcp.secret_env`, `mcp.reply_machines` | none; with the block, `/mcp`, `DECREE_GO_MCP_SECRET`, `[]` | The MCP endpoint ([§17](#17-mcp)): its path (restart only), bearer secret and the machines a `reply_<machine>` tool may answer. |
 | `endpoints[].path` | | `/` followed by literal segments and `{name}` segments. One full segment per parameter. An HTTP endpoint has a `path`; a NATS endpoint has `nats` instead. |
 | `endpoints[].nats` | | `{ stream, consumer, subject, dead_letter }` for `emit` and `reply`, `{ subject }` alone for `status` and `read`: the endpoint is a NATS endpoint ([§15](#15-nats-ingress)), without `path`, `secret_env`, `patterns` or `body`. |
 | `endpoints[].action` | `emit` | `emit`: queue a new message through the socket's `emit` ([§4](#4-handling-a-request)); requires `message` and forbids `reply`. `reply`: reply to a run waiting in a `reply` state through the socket's `reply` ([§4](#4-handling-a-request)); requires `reply` and forbids `message`. `read`: serve `GET` and `HEAD` from one machine's `state/` folder, read-only ([§14](#14-reading-a-machines-state)); requires `read` and forbids `message`, `reply`, `status` and `body`. `status`: answer `GET` and `HEAD` with one run's status, what `decree status <id> --format json` prints ([§4](#4-handling-a-request)); requires `status` (over HTTP) and forbids `message`, `reply`, `read` and `body`. `emit` and `reply` forbid `status`. decree 0.5's `event` is a config error that names `action: reply`. |
@@ -175,14 +188,14 @@ An endpoint may take a `nats:` source in place of `path`; [§15](#15-nats-ingres
 | `endpoints[].status.run` | | `status` over HTTP: the run id whose status is answered, a string that may contain `{{name}}` placeholders, such as `'{{id}}'`. A NATS `status` endpoint has no `status`: each request names its run ([§15](#15-nats-ingress)). |
 | `endpoints[].read.path` | the whole `state/` folder | `read`: a file or directory under `.decree/machines/<machine>/state/`. Relative, of segments matching `[A-Za-z0-9._-]+`, none `.` or `..` and none starting with `.`. It may contain `{{name}}` placeholders for path parameters. It need not exist at startup. |
 
-**Validation.** Every failure here is fatal at startup: the process exits non-zero and lists every error. Nothing serves until all of them pass. Steps 1–3 and 6 apply to HTTP endpoints; a NATS endpoint is checked by the rules of [§15](#15-nats-ingress), and by steps 4 and 5 for its machine and literal params. A config whose endpoints are all NATS endpoints is valid, and needs no bearer secret.
+**Validation.** Every failure here is fatal at startup: the process exits non-zero and lists every error. Nothing serves until all of them pass. Steps 1–3 and 6 apply to HTTP endpoints; a NATS endpoint is checked by the rules of [§15](#15-nats-ingress), and by steps 4 and 5 for its machine and literal params. A config whose endpoints are all NATS endpoints is valid, and needs no bearer secret. The `mcp:` block is checked by the rules of [§17](#17-mcp).
 
 1. **Path shape:** `^/[A-Za-z0-9._\-/{}]+$`, no `..`, no empty segments, every `{name}` a full segment matching `\w+`. No duplicate paths, and no two routes that conflict as `net/http` patterns: `POST <path>` for `emit` and `reply`; `GET <path>` for `status`; `GET <path>` for `read`, and `GET <path>/{rest...}` too when it has no parameters. `/healthz` and `/openapi.json` are reserved ([§7](#7-health-and-openapi)): no path is either, or under either, whatever `DECREE_GO_OPENAPI` says.
 2. **Patterns:** every `patterns` key is a parameter of its path, and every pattern compiles.
 3. **Action and placeholders:** `action` is `emit`, `reply`, `read` or `status` (`event`, decree 0.5's name, is an error that names `action: reply`), with its required key and without the others'; a mix names the form needed. A `read` or `status` endpoint has no `body`, and a `read` endpoint's `read.path` has the shape of the table above. A `status` endpoint has a non-empty `status.run`. Every `{{name}}` in `params` (`emit`), in `reply.to` and `reply.event` (`reply`), in `read.path` (`read`) or in `status.run` (`status`) is a parameter of the path. Placeholders appear only in string values. Every path parameter is used at least once, so a parameter cannot be silently dropped. A `reply` endpoint has a non-empty `reply.to` and `reply.event`, and a literal `reply.event` matches decree's event-name pattern.
 4. **Machine** (`emit` and `read`): `message.machine` or `read.machine` names a machine in the project, a file `.decree/machines/<machine>/machine.yml`.
 5. **Params** (`emit` only): every `params` key is in that machine's `data` (read its YAML). A literal value matches the data's type (`string`, `int`, `bool`, or `number`, which takes an int or a float). A value with a placeholder may feed data of any type: each request converts it ([§4](#4-handling-a-request) step 6), and a value that does not convert is that request's `400`.
-6. **Secrets:** each referenced environment variable is set, non-blank, and at least 32 characters long.
+6. **Secrets:** each referenced environment variable is set, non-blank, and at least 32 characters long, `mcp.secret_env` included.
 7. **decree:** the `decree` binary runs, `decree --version` reports 0.6.3 or newer, the first whose daemon serves the socket (a pre-release of 0.6.3, such as `0.6.3-rc.1`, is older, as in semver; an older version is an error that names the version found and the one needed: `decree is version 0.6.2, 0.6.3 or newer is required`), and `decree check --format json` in the project reports `"valid": true`.
 
 A `reply` endpoint is checked for its shape only: which runs are waiting changes over time. Neither does `read.path` have to exist, since state is written over time, nor `status.run`, a run that may come later.
@@ -294,12 +307,12 @@ A config change never restarts the daemon, because that would interrupt the runn
 
 ## 7. Health and OpenAPI
 
-Besides the configured endpoints, decree-go serves two paths. Neither takes auth, and a configured endpoint may use neither, nor a path under either (a startup error), whatever `DECREE_GO_OPENAPI` says.
+Besides the configured endpoints and the MCP endpoint ([§17](#17-mcp)), decree-go serves two paths. Neither takes auth, and a configured endpoint may use neither, nor a path under either (a startup error), whatever `DECREE_GO_OPENAPI` says.
 
 | Endpoint | Auth | Does |
 | --- | --- | --- |
 | `GET /healthz` | none | Always served. 200 `{"ok": true, "daemon": {"enabled", "running", "pid", "restarts", "since"}, "socket": {"path": ".decree/daemon.sock", "connected", "ready", "since", "grace"}, "nats": {"connected", "since"}, "config": {"loaded_at", "error": null}}`, `nats` present only when the config has a `nats:` block. 503 with the same body when the daemon is enabled but not running, decree's socket is not connected and ready, or NATS is not connected, once the start-up grace period (`daemon.grace`, 10 s by default, from startup) has ended, or the last config reload failed. `socket` and `nats` name the dependencies: `since` is when each connected or was lost (null before it first connected); `ready` whether the socket's `credits.watch` succeeded on this connection ([§2](#2-architecture)), for HTTP and NATS alike; and `grace` whether the grace period lasts. Exempt from rate limits. |
-| `GET /openapi.json` | none | Served only when `DECREE_GO_OPENAPI` is `true` ([§11](#11-command-line-and-packaging)); otherwise a 404 like any unknown path. An OpenAPI 3.1 document of every configured HTTP endpoint, `/healthz` and itself (NATS endpoints are not HTTP, and are left out): paths, path parameters with their patterns, the bearer scheme, request bodies as `text/plain`, and each endpoint's responses by its action ([§4](#4-handling-a-request), steps 6 and 7). A `read` endpoint is documented as `GET` and `HEAD` with its path parameters, `<path>/{rest}` beside it when it has none, the listing schema, file responses with the content types of [§14](#14-reading-a-machines-state), `304`, `404` and the bearer scheme. A `status` endpoint is documented as `GET` and `HEAD` with its path parameters, a `200` of `application/json` (decree's run status), `404`, `500` and the bearer scheme. Generated from the loaded config, so it follows reloads. Exempt from rate limits. |
+| `GET /openapi.json` | none | Served only when `DECREE_GO_OPENAPI` is `true` ([§11](#11-command-line-and-packaging)); otherwise a 404 like any unknown path. An OpenAPI 3.1 document of every configured HTTP endpoint, `/healthz` and itself (NATS endpoints are not HTTP, and are left out, as is the MCP endpoint, which describes itself to an MCP client): paths, path parameters with their patterns, the bearer scheme, request bodies as `text/plain`, and each endpoint's responses by its action ([§4](#4-handling-a-request), steps 6 and 7). A `read` endpoint is documented as `GET` and `HEAD` with its path parameters, `<path>/{rest}` beside it when it has none, the listing schema, file responses with the content types of [§14](#14-reading-a-machines-state), `304`, `404` and the bearer scheme. A `status` endpoint is documented as `GET` and `HEAD` with its path parameters, a `200` of `application/json` (decree's run status), `404`, `500` and the bearer scheme. Generated from the loaded config, so it follows reloads. Exempt from rate limits. |
 
 Serving the document is opt-in because it lists every path.
 
@@ -310,7 +323,8 @@ Serving the document is opt-in because it lists every path.
 - **If the new config is valid,** decree-go swaps the route table atomically: requests in flight finish on the old one. The new table reads every secret again, so a changed `secret_env` takes effect. The daemon is not restarted.
 - **If it is invalid,** decree-go keeps serving the old config, logs every error, and reports it in `/healthz` until a valid config loads.
 - **NATS endpoints** follow a valid reload too: a consumer starts for each added NATS endpoint and stops for each removed one, and changed params and patterns apply without stopping it; one whose `nats` source or `action` changed is stopped and started again. The NATS service's endpoints (`status` and `read`) follow too ([§15](#15-nats-ingress)).
-- **What reload cannot change:** `listen`, `project`, `daemon.*`, the `nats:` connection block and `nats.egress` take effect only on restart, and decree-go logs a warning naming the key (`nats` or `nats.egress`). The environment (§11) is read at startup only.
+- **MCP tools** follow a valid reload too, and each session is told when the tool list changed ([§17](#17-mcp)).
+- **What reload cannot change:** `listen`, `project`, `daemon.*`, the `nats:` connection block, `nats.egress`, the presence of the `mcp:` block and `mcp.path` take effect only on restart, and decree-go logs a warning naming the key (`nats`, `nats.egress`, `mcp` or `mcp.path`). The environment (§11) is read at startup only.
 
 ## 9. Logging and tracing
 
@@ -319,6 +333,7 @@ Serving the document is opt-in because it lists every path.
 - **The socket:** a record when decree-go connects to decree's socket and when it loses the connection, and one for each `503` that was not a full queue, with the route, the machine and the reason.
 - **NATS endpoints:** each record names the endpoint's `stream` and `consumer`, never a subject token, a header value or a body, as a request record names the route and never the path; a message decree refuses is logged with decree's message ([§15](#15-nats-ingress)). The NATS URL is logged without its user info.
 - **NATS requests** ([§15](#15-nats-ingress)): one record per request, `NATS request`, with the endpoint (`nats:<subject>`), its action, the code answered (`200`, or the error code) and `duration_ms`, never the payload, so never a run id or a file name; a `500`'s reason is logged with the endpoint.
+- **MCP tool calls** ([§17](#17-mcp)): one record per call, `MCP tool call`, with the tool, the code answered, `duration_ms` and the `message_id`, never an argument.
 - **Never logged:** secrets, bodies (notes included) and parameter values, so neither a wait id nor an event taken from the path, nor a run id a `status` endpoint answered, nor a file name a `read` endpoint served.
 - **Startup records** list every route with its action, the machine an `emit` endpoint emits to or a `read` endpoint reads, and the daemon command line; each NATS request endpoint is logged as it starts, with its action and, for `read`, its machine.
 - **Traces.** decree writes the trace itself (`runs/<id>/traces.jsonl`). decree-go only passes `traceparent` on, so a caller that traces its request sees the decree run as part of the same trace.
@@ -337,6 +352,7 @@ decree's [SECURITY.md](https://github.com/jtmckay/decree/blob/main/SECURITY.md) 
 - **Path parameters reach decree only as JSON values** of the socket's `emit` params, converted to their data's type, or `reply`'s `to` and `event`: no shell, no YAML written by decree-go, and restricted by their pattern. A message body reaches decree only as `emit`'s `body`, never read as frontmatter; a note only as `reply`'s `note`.
 - **No endpoint can choose the machine:** `message.machine` is fixed in the config, and a placeholder is not allowed there.
 - **NATS subjects are guarded by the NATS account alone.** A NATS endpoint takes no bearer secret: the account's publish permissions are the only guard on who may publish to an ingress, reply or request subject. A reply is often a person's approval, so grant publish on each reply subject only to the service that may answer it; and a `status` or `read` subject answers what a `status` or `read` endpoint over HTTP would answer behind its own secret, so grant publish on each only to the services that may read it ([§15](#15-nats-ingress)).
+- **The MCP endpoint** has its own secret, which reaches every emit endpoint's machine, and answers a waiting run only of the machines `mcp.reply_machines` lists, none by default: a reply is often a person's approval, and that list is the only guard ([§17](#17-mcp)).
 - **The OpenAPI document is off by default.** It reveals paths, not secrets, but lists every one; set `DECREE_GO_OPENAPI=true` only where that is wanted.
 
 ## 11. Command line and packaging
@@ -352,6 +368,7 @@ decree-go [-config decree-go.yml] [-check] [-healthcheck]
   | Variable | Default | Meaning |
   | --- | --- | --- |
   | `DECREE_GO_SECRET` | | The default bearer secret, at least 32 characters. Its name is the config's `secret_env`; each endpoint's own `secret_env` names another variable. |
+  | `DECREE_GO_MCP_SECRET` | | The MCP endpoint's bearer secret, at least 32 characters, when the config has an `mcp:` block ([§17](#17-mcp)). Its name is `mcp.secret_env`. |
   | `DECREE_GO_LISTEN` | | Overrides `listen` when set and non-empty. |
   | `DECREE_GO_DAEMON` | | Overrides `daemon.enabled` when set and non-empty: `true` or `false`. Any other value is a config error. |
   | `DECREE_GO_OPENAPI` | `false` | `true` serves `GET /openapi.json`; `false`, unset or empty does not. Any other value is a startup error. |
@@ -384,6 +401,7 @@ decree-go [-config decree-go.yml] [-check] [-healthcheck]
 - **Name test:** `TestNoOldName` fails if a file names the project by an old name, outside `.decree/` (whose orders and run history keep it), §13 and the README's note on the old image.
 - **NATS ingress tests** (`internal/natsingress`, and `cmd/decree-go` for shutdown and `-check`) run an in-process `nats-server` with JetStream (`internal/natstest`) and the stub socket, never the network: emits with their idempotency keys acked; two endpoints sharing a machine's 2 credits; `-32001` held with `InProgress`, then acked once the credits rise, or nakked after `AckWait`; `-32602` to `dead_letter` and termed, or termed and logged; a lost ack redelivered and answered as a duplicate; `-32603` and a socket down; replies, and a redelivered reply termed at info; reloads; SIGTERM with emits in flight; and the config rules. A `credits.watch` answered `-32603` is retried without reconnecting, with `/healthz` unhealthy past the grace until it succeeds.
 - **NATS egress tests** (`internal/natsegress`, and `cmd/decree-go` for start and isolation) run an in-process `nats-server` with JetStream and the stub socket, which streams `event` and `events.overflow` notifications, replays from `after`, and answers `truncated`: three events of a run on their subjects in `seq` order, with `Nats-Msg-Id` and the CloudEvents headers; a restart that subscribes from the stored cursor, a consumer seeing each event once; `events.overflow` resubscribing from its cursor; `truncated` logged; `machines` filtering; a socket restart; a publish retried until a stream covers it; no stream at start, a non-zero exit naming the subject; and an HTTP and a NATS emit answered while the egress's NATS connection is blocked (a proxy, `natstest.Proxy`, that stops carrying one client's connection).
+- **MCP tests** (`internal/server`, the SDK's client over `httptest` with the stub socket and the stub `decree`; `internal/config` for its rules): the tool list (one per emit endpoint with its params' schema, `run_status`, `reply_review` alone); an emit tool queuing what HTTP would and refusing a param of the wrong type, a pattern, a body rule or size before the stub; a full queue, decree's `-32001`, `-32602` and no daemon; `401` on the failure budget and the auth-then-budget order; `405`; `run_status`; the reply allowlist (a run of `review` reaches the stub, another machine's run, an unknown run and a wait id do not); a resource update on a run's `run_finished`, and after the socket restarts; the attention and run resources; a reload changing the tools and warning for `mcp.path`; and tool call records without arguments.
 - **The gate** runs `gofmt -l`, `go vet ./...` and `go test -race ./...`.
 
 ## 13. Differences from existential's decree-webhook
@@ -408,6 +426,7 @@ decree-go [-config decree-go.yml] [-check] [-healthcheck]
 | HTTP only | NATS ingress: an endpoint with a `nats:` source is a JetStream durable pull consumer, each message emitted or replied through the socket, fetched only when the machine's credits allow and acked once decree answers an id ([§15](#15-nats-ingress)) | Order 13: systems that publish to NATS trigger decree without an HTTP hop, with JetStream's acks, `Nak` and `Term` carrying decree's answers, and the credit gate shared with HTTP. |
 | No way to ask how one run is doing | `action: status`: one run's status, what `decree status <id> --format json` prints, unchanged, over HTTP `GET` or a NATS request ([§4](#4-handling-a-request), [§15](#15-nats-ingress)) | Order 15: a caller asks about its run when it wants to, rather than following every event; it needs no daemon. |
 | No way to learn how a run went | NATS egress: every run event the socket streams is published to JetStream, `<prefix>.runs.<machine>.<run>.<type>`, as a CloudEvent, with a cursor in JetStream KV ([§16](#16-nats-egress)) | Order 14: a caller follows its runs without reading `runs/`, and a restart loses and repeats nothing a consumer sees within the duplicate window. |
+| HTTP and NATS only | MCP: the Streamable HTTP transport at `mcp.path`, behind its own secret and the rate budgets: one tool per HTTP `emit` endpoint (its path parameters typed from the machine's data, its idempotency keys `mcp:<path>:<key>`), `run_status`, and `reply_<machine>` only for the machines `mcp.reply_machines` lists (none by default), each answering only runs of its machine; `.decree/attention/` and each run's status as resources, a run's subscribed to by its events ([§17](#17-mcp)) | Order 16: an agent without a shell, or without access to the project, starts work, follows it and answers it, through the same socket and credit gate as HTTP and NATS. |
 | Written for decree 0.4 | decree 0.6.3 or newer: `action: reply` replies through the socket's `reply`; machines are `.decree/machines/<name>/machine.yml`; the example's daemon runs `decree install && decree daemon` | Migration 09 moved from decree 0.5 to 0.6 and follows 0.6's names, without legacy aliases: `decree event` became `decree reply`, a `person` state a `reply` state, and a machine file a directory. So `action: event` is a config error that names `action: reply`. Order 12 requires 0.6.3, whose daemon serves `.decree/daemon.sock`; an older decree fails validation step 7, naming both versions. |
 
 **Kept unchanged:**
@@ -711,3 +730,79 @@ Records carry `"component": "nats_egress"`: each subscribe with its `after` and 
 ### Security
 
 The egress's NATS user publishes to `<subject_prefix>.runs.>` and reads and writes the `DECREE_GO_CURSORS` bucket (`$KV.DECREE_GO_CURSORS.>` and the JetStream API for it, and creating it once). An event holds what the run's scripts and decisions put in it (states, events, notes, a model's reasons): grant subscribe on `<subject_prefix>.runs.>` only to services trusted with the project's run history.
+
+## 17. MCP
+
+An agent without a shell, or without access to the project, starts decree work, follows it, and answers a run that waits for it, through the [Model Context Protocol](https://modelcontextprotocol.io). decree-go serves it on its own HTTP server, behind the same TLS proxy, with the official Go SDK (`github.com/modelcontextprotocol/go-sdk`). Nothing new reaches decree: every write goes through the socket and its credit gate ([§4](#4-handling-a-request)), every read is a `decree status` or a file read, and decree-go writes nothing into `.decree/`.
+
+### Config
+
+```yaml
+mcp:
+  path: /mcp                       # default
+  secret_env: DECREE_GO_MCP_SECRET # default
+  reply_machines: [review]         # empty by default
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `mcp` | none | The MCP endpoint is served only when the block is present; `mcp: {}` serves it with the defaults. Adding or removing it takes effect only on restart, with a warning naming `mcp`. |
+| `mcp.path` | `/mcp` | Where it is served: `POST`, `GET` and `DELETE` (the Streamable HTTP transport). Step 1's shape, without `{name}` parameters; it must not conflict with an endpoint's routes, and is neither `/healthz` nor `/openapi.json` nor under either. A change takes effect only on restart, with a warning naming `mcp.path`. |
+| `mcp.secret_env` | `DECREE_GO_MCP_SECRET` | The variable holding its bearer secret, checked as step 6 checks every secret. A reload reads it again. |
+| `mcp.reply_machines` | `[]` | The machines whose waiting runs a `reply_<machine>` tool answers (Tools, below). Each a machine of the project (step 4), named once. |
+
+**Validation** (`decree-go -check` and every reload) also checks the tool names: one per HTTP emit endpoint, `run_status`, and one per reply machine, each made only of `[A-Za-z0-9_-]`, at most 128 characters, and unique. Two that collide are a config error naming both. Errors name the block as `mcp`.
+
+### Transport and auth
+
+- **Streamable HTTP**, stateful: a client initializes a session (its `Mcp-Session-Id`), sends requests with `POST`, holds a `GET` stream for notifications, and ends the session with `DELETE`. A session with no request for an hour is closed; a client that waits longer pings.
+- **The order of [§4](#4-handling-a-request)** applies to every HTTP request to `mcp.path`, as to an endpoint: route (another method is a `405` with `Allow: GET, HEAD, POST, DELETE`, a path below it a `404`, both charged to the failure budget); then `Authorization: Bearer <secret>` (missing or wrong: `401` with `WWW-Authenticate: Bearer`, charged to the failure budget); then `rate_max` (a `429` with `Retry-After` when spent). Each HTTP request spends one: a `GET` stream once, however long it stays open.
+- **Size.** A request's body is capped at `6 × max_body_bytes + 64 KiB`, the JSON of a body at `max_body_bytes` with every byte escaped; a tool's `body` and a reply's `note` are held to `max_body_bytes` themselves.
+- The SDK's own DNS-rebinding check (a `Host` other than localhost on a localhost connection) is off: behind a TLS proxy every request has the proxy's `Host`, and the bearer secret is the guard. OAuth is out of scope, as for HTTP.
+
+### Tools
+
+Every tool answers a result whose text is JSON and whose `structuredContent` is the same object, or a **tool error** (`isError: true`) whose text says what to do and whose `structuredContent` is `{ "error": "<text>", "code": <code>, "retry": <bool> }`:
+
+- `code: -32001`, `retry: true`: try again later. Nothing was queued: the queue is full or the credit gate is empty, decree is not connected (no daemon), decree failed (`-32603`), or `decree status` failed. A call with no answer within 10 s may have been queued: its text says to call again with the same `idempotency_key`.
+- `code: -32602`, `retry: false`: do not call again with the same arguments. The arguments failed the tool's input schema or a conversion, before anything reached decree; or decree refused the call (`-32602`), with decree's message.
+
+**One tool per HTTP `emit` endpoint** (a NATS emit endpoint has no path, and no tool). It may do no more than its endpoint does over HTTP: the endpoint's config is still the only thing that sets params ([§10](#10-security)).
+
+- **Name:** the endpoint's path, each character outside `[A-Za-z0-9_-]` (`/`, `{`, `}`, `.`) written as `_`, and `_` trimmed from both ends: `/notify` is `notify`, `/notify/{title}` is `notify__title`. The description names the path and the machine, and says that a call that times out may have queued the message.
+- **Input schema** (an object, no other properties):
+  - **One property per path parameter, each required.** A parameter that is a param's whole value (`rounds: "{{rounds}}"`) is typed from that param's `data` (`int` as `integer`, `number`, `bool` as `boolean`; when such params disagree, `string`), so a JSON value of the wrong type is rejected by the schema. Any other parameter is a `string` with the endpoint's pattern and `maxLength: 200`.
+  - **`body`**, a string: required when the endpoint's `body` is `required`, optional when `optional`, absent when `none`.
+  - **`idempotency_key`**, an optional string of printable ASCII, short enough for its prefix.
+- **A call** is handled as an HTTP request from step 4 on: each parameter's text (a typed value as its decimal or `true`/`false`) must match its pattern and be at most 200 bytes; the params are built as HTTP builds them, literals fixed and placeholders filled, each converted to its data's type; the body follows the endpoint's `body` rule, `max_body_bytes` and UTF-8, and a non-empty one gets a trailing newline. `idempotency_key` is sent as `mcp:<endpoint path>:<key>`, its own namespace beside `http:` and `nats:`. The `traceparent` and `tracestate` of the HTTP request that carried the call are passed on when valid. It draws from the same credit gate as HTTP and NATS, within 10 s, and is not cut short by the client going away.
+- **Result:** `{ "id", "machine" }`, the run id decree answered (a duplicate answers the first id).
+
+**`run_status { id }`**, always offered, needing no `status` endpoint: one run's status, what `decree status --format json -- <id>` prints, unchanged, as a `status` endpoint answers it ([§4](#4-handling-a-request)). `id` matches `[A-Za-z0-9._-]{1,128}`. An unknown run is a `-32602` tool error, `no such run`; a failure a `-32001`, its reason logged.
+
+**`reply_<machine> { to, event, note? }`**, one for each machine in `mcp.reply_machines`, and none by default. A `reply` state is often a person's approval, and nothing in decree stops a model from answering it: **this list is the only guard**, and each tool answers only runs of its machine.
+
+- `to` is a run id (`^[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{6}$`), never a wait id: decree's socket `reply` to a run id answers its current wait, and `decree status` takes a run id only.
+- **Before the socket's `reply`,** decree-go runs `decree status --format json -- <to>`, read-only, and goes on only when the run's own top-level `machine` is `<machine>`, whether or not it has a parent. An unknown run and a run of another machine are the same `-32602` tool error, `<to> is not a run of machine <machine>`, so one tool tells nothing of another machine's runs; nothing is sent. A failure to run `decree` is a `-32001`, its reason logged.
+- `event` and `note` go to the socket's `reply` unchanged (an empty note sends none); decree validates them, and its `-32602` (not waiting, an event it does not accept, already replied) is a `-32602` tool error with decree's message. A reply takes no credit.
+- **Result:** `{ "id", "to", "event" }`.
+
+### Resources
+
+- **`decree://attention/<name>`**: each file directly in `.decree/attention/` — a run that failed, was interrupted, or waits for a reply, and the question it asks (decree's `attention.schema.json` frontmatter and its body) — listed by `resources/list` as the folder holds them, read-only, with the `Content-Type` of [§14](#14-reading-a-machines-state) (`text/markdown` for `.md`). A name outside `[A-Za-z0-9._-]+`, a dotfile, a symlink out of the folder, anything not a regular file, and a file over 1 MiB are not served.
+- **`decree://runs/<id>`** (a resource template): the run's status, as `run_status` answers it, `application/json`. An unknown run is MCP's resource-not-found error.
+- **Subscriptions.** A client may subscribe to a run's resource, and only to one: it is sent `notifications/resources/updated` for that URI on each event of that run. The events come from decree-go's own `events.subscribe` on decree's socket, on a connection of its own, which works whether or not NATS egress is configured: from now at start, and, after the connection drops (dialled again with backoff, 100 ms doubling to 5 s) or an `events.overflow`, from the last event seen. So a client hears when a run it started finishes (`run_finished`), then reads the resource.
+
+### Reload
+
+The tools follow a valid reload ([§8](#8-reloading-the-config)), as the endpoints they come from do: a tool is added for an added emit endpoint or reply machine, removed for a removed one, and replaced when its schema or description changed, and each session is sent `notifications/tools/list_changed` only when the list changed. A reload reads `mcp.secret_env` again. `mcp.path`, and adding or removing the `mcp` block, take effect only on restart, with a warning naming the key; the endpoint keeps serving at the startup path meanwhile.
+
+### Logs
+
+One record per tool call, `MCP tool call`, with the tool, the code answered (`0` for a result), `duration_ms` and the `message_id` of a queued message or reply, never an argument: so never a body, a note, a key, a parameter value or a run id. The HTTP requests to `mcp.path` are logged as any request, with the route `mcp.path`. The SDK's own records, which name resource URIs, are not written.
+
+### Security
+
+- **The MCP secret reaches every emit endpoint's machine,** whatever that endpoint's own `secret_env`: give it its own variable, and treat it as the most powerful of them. It never answers a run unless `reply_machines` names the run's machine.
+- **A model can answer an approval** only through a `reply_<machine>` tool, and only for the machines listed: leave `reply_machines` empty unless a model may answer every run of each machine listed.
+- **Read-only beside that:** `run_status` and the run resources run `decree status`, as a `status` endpoint does; the attention resources read files. A run's events and an attention file hold what its scripts and decisions put in them, so the MCP secret is also a read secret.
+- **Nothing is written** into `.decree/`; every write goes through the socket.

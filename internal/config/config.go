@@ -85,8 +85,29 @@ type Config struct {
 	Limits    Limits `yaml:"limits"`
 	// NATS is the connection of the NATS endpoints; nil when the key is
 	// absent.
-	NATS      *NATS      `yaml:"nats"`
+	NATS *NATS `yaml:"nats"`
+	// MCP serves the Model Context Protocol on the HTTP server (SPEC.md
+	// §17); nil when the key is absent.
+	MCP       *MCP       `yaml:"mcp"`
 	Endpoints []Endpoint `yaml:"endpoints"`
+}
+
+// Defaults of the mcp: block (SPEC.md §17).
+const (
+	DefaultMCPPath      = "/mcp"
+	DefaultMCPSecretEnv = "DECREE_GO_MCP_SECRET"
+)
+
+// MCP is the Model Context Protocol server, on decree-go's HTTP server
+// at Path, over the Streamable HTTP transport (SPEC.md §17).
+type MCP struct {
+	// Path is where it is served. It takes effect only on restart.
+	Path string `yaml:"path"`
+	// SecretEnv names the environment variable holding its bearer secret.
+	SecretEnv string `yaml:"secret_env"`
+	// ReplyMachines are the machines whose waiting runs a reply_<machine>
+	// tool may answer; none by default.
+	ReplyMachines []string `yaml:"reply_machines"`
 }
 
 // NATS is the one connection to a NATS server that every NATS endpoint
@@ -518,6 +539,14 @@ func Parse(data []byte) (*Config, error) {
 	var extra yaml.Node
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, errors.New("the config must be a single YAML document")
+	}
+	if c.MCP != nil {
+		if c.MCP.Path == "" {
+			c.MCP.Path = DefaultMCPPath
+		}
+		if c.MCP.SecretEnv == "" {
+			c.MCP.SecretEnv = DefaultMCPSecretEnv
+		}
 	}
 	// Defaults inside endpoints are applied after decoding: a struct-level
 	// UnmarshalYAML would lose the decoder's KnownFields check.

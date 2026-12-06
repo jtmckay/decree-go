@@ -234,6 +234,15 @@ func runServe(path string, stderr io.Writer) int {
 		close(egressDone)
 	}
 
+	// The MCP server follows decree's run events on its own connection to
+	// the socket, for the sessions subscribed to a run (SPEC.md §17).
+	mcpDone := make(chan struct{})
+	if m := srv.MCP(); m != nil {
+		go func() { defer close(mcpDone); m.Run(ctx) }()
+	} else {
+		close(mcpDone)
+	}
+
 	// The daemon starts after validation and before listening.
 	var sup *daemon.Supervisor
 	if c.Daemon.Enabled {
@@ -253,6 +262,7 @@ func runServe(path string, stderr io.Writer) int {
 	stop() // ends the ingress and egress too when listening failed
 	<-ingressDone
 	<-egressDone
+	<-mcpDone
 	if sup != nil {
 		sup.Stop()
 	}

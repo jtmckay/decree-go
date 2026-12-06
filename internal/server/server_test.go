@@ -35,6 +35,8 @@ var (
 	approveSecret = strings.Repeat("d", 48)
 	// readSecret is the own secret of the example's read endpoint.
 	readSecret = strings.Repeat("r", 40)
+	// mcpSecret is the MCP endpoint's secret.
+	mcpSecret = strings.Repeat("m", 40)
 )
 
 const (
@@ -67,6 +69,13 @@ data:
   loud:  { type: bool, default: false }
 states:
   go: { invoke: go, transitions: { done: done } }
+  done: { final: true }
+`
+	reviewMachine = `name: review
+description: test machine
+initial: approval
+states:
+  approval: { reply: { options: [approve, reject] }, transitions: { approve: done, reject: done } }
   done: { final: true }
 `
 	leaseMachine = `name: gpu_lease
@@ -135,6 +144,7 @@ func newFixtureHook(t *testing.T, cfg string, opts Options, hook func(*decreetes
 	write(t, config.MachineFile(proj, "comfy_image"), comfyMachine)
 	write(t, config.MachineFile(proj, "flags"), flagMachine)
 	write(t, config.MachineFile(proj, "gpu_lease"), leaseMachine)
+	write(t, config.MachineFile(proj, "review"), reviewMachine)
 	path := filepath.Join(proj, "decree-go.yml")
 	write(t, path, cfg)
 	stub := decreetest.New(t)
@@ -144,6 +154,7 @@ func newFixtureHook(t *testing.T, cfg string, opts Options, hook func(*decreetes
 	t.Setenv("COMFY_SECRET", comfySecret)
 	t.Setenv("DECREE_GO_APPROVE_SECRET", approveSecret)
 	t.Setenv("DECREE_GO_READ_SECRET", readSecret)
+	t.Setenv(config.DefaultMCPSecretEnv, mcpSecret)
 	c, err := config.Load(path)
 	if err != nil {
 		t.Fatal(err)

@@ -178,6 +178,7 @@ var reservedRoutes = []string{"GET " + HealthPath, "GET " + OpenAPIPath}
 // paths is step 1, plus the reserved paths of SPEC.md §7.
 func (v *validator) paths() {
 	mux := http.NewServeMux()
+	defer v.mcp(mux)
 	seen := map[string]bool{}
 	for _, e := range v.c.Endpoints {
 		if e.NATS != nil {
@@ -244,17 +245,22 @@ func reservedConflict(pattern string) error {
 
 // pathShape checks one path's shape and reports every problem with it.
 func (v *validator) pathShape(p string) bool {
+	return v.pathShapeOf(p, p)
+}
+
+// pathShapeOf is pathShape, reporting each problem as who's.
+func (v *validator) pathShapeOf(who, p string) bool {
 	if p == "" {
-		v.add(p, RulePath, "path is required")
+		v.add(who, RulePath, "path is required")
 		return false
 	}
 	ok := true
 	if !pathShape.MatchString(p) {
-		v.add(p, RulePath, "must match %s", pathShape)
+		v.add(who, RulePath, "must match %s", pathShape)
 		ok = false
 	}
 	if strings.Contains(p, "..") {
-		v.add(p, RulePath, "must not contain ..")
+		v.add(who, RulePath, "must not contain ..")
 		ok = false
 	}
 	if !strings.HasPrefix(p, "/") {
@@ -263,7 +269,7 @@ func (v *validator) pathShape(p string) bool {
 	params := map[string]bool{}
 	for _, seg := range strings.Split(p[1:], "/") {
 		if seg == "" {
-			v.add(p, RulePath, "has an empty segment")
+			v.add(who, RulePath, "has an empty segment")
 			ok = false
 			continue
 		}
@@ -272,12 +278,12 @@ func (v *validator) pathShape(p string) bool {
 		}
 		m := paramSegment.FindStringSubmatch(seg)
 		if m == nil {
-			v.add(p, RulePath, "segment %q: a parameter must be a full segment {name}, name matching \\w+", seg)
+			v.add(who, RulePath, "segment %q: a parameter must be a full segment {name}, name matching \\w+", seg)
 			ok = false
 			continue
 		}
 		if params[m[1]] {
-			v.add(p, RulePath, "parameter {%s} appears twice", m[1])
+			v.add(who, RulePath, "parameter {%s} appears twice", m[1])
 			ok = false
 		}
 		params[m[1]] = true
@@ -695,6 +701,13 @@ func (v *validator) secrets() {
 			continue
 		}
 		use(env, e.Path)
+	}
+	if m := v.c.MCP; m != nil {
+		if m.SecretEnv == "" {
+			v.add(MCPName, RuleSecrets, "secret_env is empty")
+		} else {
+			use(m.SecretEnv, MCPName)
+		}
 	}
 	if n := v.c.NATS; n != nil {
 		for _, f := range []struct{ key, env string }{{"nats.creds_env", n.CredsEnv}, {"nats.nkey_env", n.NkeyEnv}} {

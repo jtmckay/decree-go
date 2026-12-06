@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"path"
 	"strings"
@@ -53,6 +54,14 @@ type Server struct {
 	budgets *budgets
 	// health reports for /healthz; the Live serving this Server sets it.
 	health func() health
+	// mcpRoute and mcpSecret are the MCP endpoint's path and bearer
+	// secret, and mcpState its tools, when the config has an mcp: block
+	// (SPEC.md §17).
+	mcpRoute  string
+	mcpSecret []byte
+	mcpState  *mcpState
+	// servingMCP is the mcp: block this route table serves.
+	servingMCP *config.MCP
 }
 
 // Options are the settings of the environment, read once at startup, and
@@ -63,12 +72,35 @@ type Options struct {
 	// Socket is the one client of decree's socket every write goes
 	// through, and its credit gate. Without one, emit and reply are 503s.
 	Socket *decreesock.Client
+	// MCP is the MCP server, which outlives reloads with its sessions;
+	// New creates it when the config has an mcp: block.
+	MCP *MCP
 }
 
 // New builds the route table of a validated config. Secrets are read from
 // the environment now.
 func New(c *config.Config, opts Options) (*Server, error) {
-	return newServer(c, newBudgets(c.Limits), opts)
+	if c.MCP != nil && opts.MCP == nil {
+		opts.MCP = NewMCP(decreesock.Path(c.ProjectDir))
+	}
+	s, err := newServer(c, newBudgets(c.Limits), opts)
+	if err != nil {
+		return nil, err
+	}
+	s.activateMCP()
+	return s, nil
+}
+
+// MCP is the MCP server, nil when the startup config has no mcp: block.
+// Its Run follows the run events that update subscribed resources.
+func (s *Server) MCP() *MCP { return s.opts.MCP }
+
+// activateMCP hands the MCP server this route table's tools. A Server
+// calls it once it serves: at startup, and on a reload after the swap.
+func (s *Server) activateMCP() {
+	if s.opts.MCP != nil && s.mcpState != nil {
+		s.opts.MCP.activate(s.mcpState)
+	}
 }
 
 // newServer is New with the rate budgets given, so that a reload keeps
@@ -106,6 +138,9 @@ func newServer(c *config.Config, b *budgets, opts Options) (*Server, error) {
 				return nil, fmt.Errorf("endpoint %s: %w", ce.Path, err)
 			}
 		}
+	}
+	if err := s.handleMCP(c); err != nil {
+		return nil, err
 	}
 	if err := s.handleReserved(c); err != nil {
 		return nil, err
@@ -186,7 +221,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // and the methods that route allows, or "" when no route has the path.
 func (s *Server) allowed(r *http.Request) (route, allow string) {
 	var methods []string
-	for _, m := range []string{http.MethodGet, http.MethodPost} {
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
 		probe := *r
 		probe.Method = m
 		_, pattern := s.mux.Handler(&probe)
@@ -202,6 +237,37 @@ func (s *Server) allowed(r *http.Request) (route, allow string) {
 		}
 	}
 	return route, strings.Join(methods, ", ")
+}
+
+// handleMCP registers the MCP endpoint's POST, GET and DELETE at
+// mcp.path, and builds its tools, when the config has an mcp: block and
+// the MCP server runs.
+func (s *Server) handleMCP(c *config.Config) error {
+	if c.MCP == nil || s.opts.MCP == nil {
+		return nil
+	}
+	env := c.MCP.SecretEnv
+	secret := os.Getenv(env)
+	if len(secret) < config.MinSecretLen {
+		return fmt.Errorf("mcp: secret %s is not set or shorter than %d characters", env, config.MinSecretLen)
+	}
+	s.mcpRoute, s.mcpSecret = c.MCP.Path, []byte(secret)
+	served := *c.MCP
+	s.servingMCP = &served
+	for _, pattern := range c.MCP.Routes() {
+		if err := handle(s.mux, pattern, func(w http.ResponseWriter, r *http.Request) {
+			logged(r).route = s.mcpRoute
+			s.serveMCP(w, r)
+		}); err != nil {
+			return fmt.Errorf("mcp %s: %w", c.MCP.Path, err)
+		}
+	}
+	st, err := newMCPState(c, s)
+	if err != nil {
+		return err
+	}
+	s.mcpState = st
+	return nil
 }
 
 // handleReserved registers GET /healthz, always, and GET /openapi.json
