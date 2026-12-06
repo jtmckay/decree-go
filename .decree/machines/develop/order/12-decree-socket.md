@@ -27,6 +27,8 @@ Prior art:
 ## Outcome
 
 - **Version.** Validation requires decree 0.6.3 or newer, and names the version found and the version needed. The Dockerfile's `DECREE_TAG` default, `example/daemon/Dockerfile` and the docs pin `v0.6.3`.
+- **Typed params.** The socket takes each param as a JSON value of the type the machine's `data` gives it, and converts nothing. So decree-go converts each param's string to that type, as `decree emit --param` does. A value that does not convert is a `400` naming the param, and is never sent. A param the machine does not type is sent as a string.
+- **The body stays the body.** Over the socket, a message body is never read as frontmatter, so the empty frontmatter block that SPEC §4 step 6 adds today is no longer sent.
 - **Writes go only through the socket.** `emit` and `reply` endpoints never run `decree`. decree-go keeps one connection to `.decree/daemon.sock`, reconnects with backoff when it drops, and renews its credit watch after reconnecting.
 - **Credit gate per machine.**
   - decree-go keeps one credit count for each machine an endpoint names, from `credits.watch`.
@@ -37,13 +39,14 @@ Prior art:
 
   | decree's answer | `emit` | `reply` |
   | --- | --- | --- |
-  | `{ id }`, or `{ id, duplicate: true }` | `202 { "id" }`, `Location: /runs/{id}` | `202 { "id", "to", "event" }`, `Location: /runs/{id}` |
+  | `{ id }`, or `{ id, duplicate: true }` | `202 { "id", "machine" }`, `Location: /runs/{id}` | `202 { "id", "to", "event" }`, `Location: /runs/{id}` |
   | `-32602` | `400` with decree's message | `409` with decree's message |
   | `-32001`, or the gate at 0 | `503`, `Retry-After: 1` | `503`, `Retry-After: 1` |
   | `-32603`, or not connected | `503`, `Retry-After: 1` | `503`, `Retry-After: 1` |
 
   - Today's `201` and `path` are gone.
   - An empty gate answers at once; a request never waits for credits.
+  - A socket call that has no answer within 10 s (today's emit timeout) is a `503`, and its credit is returned.
 - **`Idempotency-Key`.** An `emit` request's `Idempotency-Key` header (1–255 printable ASCII; anything else is a `400`) is sent as `idempotency_key` = `http:<endpoint path>:<key>`. The response echoes the header, and a repeat answers the same `202` and id as the first.
 - **Trace context.** `traceparent` and `tracestate` pass through as today.
 - **Unchanged:** the `read` endpoints and `GET /runs/{id}` stay file-based and work with no daemon.
@@ -83,6 +86,10 @@ Prior art:
 - **Given** no daemon serving the socket
   **When** an `emit` request arrives, `GET /runs/<id>` is asked for, and `/healthz` is checked after the grace period
   **Then** the emit is 503 with `Retry-After`, the run is served from its files, and `/healthz` is unhealthy, naming the socket
+
+- **Given** an `emit` endpoint whose machine types `rounds` as an integer, and a body that starts with `---\nmachine: other\n---`
+  **When** it receives `rounds=2`, then `rounds=two`
+  **Then** the first reaches decree as the integer 2, with the body unchanged, for the endpoint's machine; the second is a 400 naming `rounds`, and nothing reaches decree
 
 - **Given** decree 0.6.2 on `PATH`
   **When** `decree-go -check` runs

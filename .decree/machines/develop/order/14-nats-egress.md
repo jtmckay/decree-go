@@ -30,10 +30,9 @@ Prior art:
     egress:
       project: shop          # required: the KV key and ce-source
       subject_prefix: decree # default
-      machines: [fulfil]     # optional; every machine when absent
   ```
 
-- **Subjects.** Each `event` notification is published to `<subject_prefix>.runs.<machine>.<run>.<event type>`.
+- **Subjects.** decree-go subscribes to every machine's events. Each `event` notification is published to `<subject_prefix>.runs.<machine>.<run>.<event type>`.
   - `<machine>` is the notification's `machine`, the root run's machine.
   - `<run>` is the run id with each `.` written as `_`. A run id never holds `_`, so the mapping is reversible, and the id stays one subject token.
 - **Headers and payload.**
@@ -43,9 +42,10 @@ Prior art:
 - **Stream.** decree-go does not create the stream. At start it fails, naming the subject, when no stream covers `<subject_prefix>.runs.>`.
 - **Cursor.**
   - Once JetStream acknowledges a publish, that event's cursor is the latest.
-  - It is stored in the KV bucket `DECREE_GO_CURSORS` under the key `<project>`, at most once a second and on shutdown.
+  - It is stored in the KV bucket `DECREE_GO_CURSORS` (created if missing; it is decree-go's own state) under the key `<project>`, at most once a second and on shutdown.
   - On start or reconnect, decree-go subscribes with `after` set to the stored cursor.
 - **Recovery.** On `events.overflow`, decree-go resubscribes from its cursor. On `truncated: true`, it logs a warning that events may be missing because they were pruned before publication.
+- **Reload.** `nats.egress` applies only on restart, with a warning, as for `listen`.
 - **Isolation.** Egress uses its own socket connection and its own NATS connection, so a slow or broken egress never delays ingress or HTTP.
 - **Docs.** SPEC.md gains a section on egress: subjects, headers, cursor and guarantees. It says a consumer sees each event once only within the stream's duplicate window, at least 2 minutes (JetStream's default), and otherwise must dedupe by `ce-id`. The README shows a stream definition that covers the subjects.
 
