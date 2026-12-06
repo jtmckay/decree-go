@@ -14,15 +14,16 @@ Prior art: order 06's packaging and end-to-end test.
 - **Compose example.** `example/compose.yml` runs three containers:
   - `nats`, with JetStream and a stream covering the ingress and egress subjects;
   - `decree`, running `decree install && decree daemon`;
-  - `decree-go`, with HTTP, a NATS `emit` endpoint, egress and MCP configured.
+  - `decree-go`, with HTTP, a NATS `emit` endpoint, a NATS reply endpoint, egress and MCP configured.
 
   `decree` and `decree-go` share `.decree/` on a local volume under one uid/gid. The example's machine sets `queue:`.
 - **End-to-end test.** The test uses the real `decree` (0.6.3 or newer) and an in-process `nats-server`. It is skipped, saying why, when `decree` is not on `PATH`, like order 06's. It shows:
   - a message published to the ingress subject runs, and that run's events arrive on the egress subject in `seq` order, each once after dedupe by `Nats-Msg-Id`;
   - decree-go killed and restarted while messages are in flight loses none and queues none twice;
   - with the machine's `queue` full, ingress fetches nothing more, and it resumes when the queue drains;
+  - **NATS only**, with no HTTP endpoint configured: a message published to the ingress subject starts a run that waits in a `reply` state; its `waiting` event, with `wait_id` and `options`, arrives on the egress subject; a reply published to the reply subject with that `wait_id` resumes it; and its `run_finished` event arrives on the egress subject;
   - an HTTP `emit`, and an MCP tool call, each start a run.
-- **Docs.** The README's quick start uses the Compose example. The README and SPEC.md state the decree requirement (≥ 0.6.3). CI's comment on the skipped end-to-end test still holds.
+- **Docs.** The README's quick start uses the Compose example, and a second section shows a NATS-only deployment: the config, the subjects, and how a service follows a run and answers its wait. The README and SPEC.md state the decree requirement (≥ 0.6.3). CI's comment on the skipped end-to-end test still holds.
 
 ## Constraints
 
