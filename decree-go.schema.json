@@ -260,7 +260,7 @@
               "examples": [
                 "orders.*.created",
                 "decree.reply.deploy",
-                "decree.runs.get"
+                "decree.status"
               ]
             },
             "dead_letter": {

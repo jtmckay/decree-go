@@ -1,0 +1,6 @@
+#!/bin/sh
+# Replace with a real notification. A service following the run on NATS
+# needs none: its waiting event, with this wait id and the options, is
+# published on decree.runs.review.<run>.waiting.
+set -e
+echo "review: answer wait $DECREE_WAIT_ID on decree.reply.review"

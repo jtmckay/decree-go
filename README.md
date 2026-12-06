@@ -1,6 +1,6 @@
 # decree-go
 
-decree-go is the HTTP and NATS front door of a [decree](https://github.com/jtmckay/decree) 0.6.3 project. Endpoints defined in one YAML file turn authenticated `POST`s into decree messages, always handed to the running daemon over its socket, `.decree/daemon.sock`, so ids, durable writes, validation of the machine and its typed `params`, idempotency keys, queue bounds and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through the socket's `reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status, or answer one run's status. An endpoint can also take its messages from a NATS JetStream consumer, and a `status` or `read` endpoint can answer NATS requests ([below](#nats-ingress)). An agent can do the same through the Model Context Protocol ([below](#mcp)). It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
+decree-go is the HTTP and NATS front door of a [decree](https://github.com/jtmckay/decree) project, and needs decree 0.6.3 or newer. Endpoints defined in one YAML file turn authenticated `POST`s into decree messages, always handed to the running daemon over its socket, `.decree/daemon.sock`, so ids, durable writes, validation of the machine and its typed `params`, idempotency keys, queue bounds and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through the socket's `reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status, or answer one run's status. An endpoint can also take its messages from a NATS JetStream consumer, and a `status` or `read` endpoint can answer NATS requests ([below](#nats-ingress)). An agent can do the same through the Model Context Protocol ([below](#mcp)). It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
 
 ## Install
 
@@ -16,7 +16,51 @@ The project was called decree-go-rest until NATS and MCP front doors joined HTTP
 
 ## Quick start
 
-In a [decree](https://github.com/jtmckay/decree) project with a machine `notify` (setting one up is covered there), a config in `.decree/decree-go.yml`:
+decree-go needs **decree 0.6.3 or newer**, the first whose daemon serves `.decree/daemon.sock`; the images below ship `v0.6.3`.
+
+[`example/compose.yml`](example/compose.yml) runs the whole path in three containers: `nats` (JetStream, with the stream `DECREE`), `decree` (`decree install && decree daemon`, which runs your machines' scripts) and `decree-go` (HTTP, NATS and MCP, and every run event published to NATS). In a [decree](https://github.com/jtmckay/decree) project (setting one up is covered there), from a checkout of this repository:
+
+```sh
+cp -r example/compose.yml example/daemon example/nats /path/to/project/
+cp example/.decree/decree-go.compose.yml /path/to/project/.decree/
+cp -r example/.decree/machines/notify example/.decree/machines/review /path/to/project/.decree/machines/
+cd /path/to/project
+
+printf '%s=%s\n' \
+  DECREE_GO_SECRET "$(openssl rand -hex 32)" \
+  DECREE_GO_MCP_SECRET "$(openssl rand -hex 32)" > .env
+chmod 600 .env
+docker compose run --rm --no-deps decree-go -check   # validates the config, the machines and decree
+docker compose up -d
+```
+
+`decree` and `decree-go` run as one uid/gid (`1000:1000`; set `user:` to your project's owner, `id -u`:`id -g`) and share `.decree/`, a local bind mount: decree-go only connects to the daemon's socket, and mounts nothing else, read-only. Then queue a message over HTTP:
+
+```sh
+set -a; . ./.env; set +a
+curl -sS -X POST http://127.0.0.1:8801/notify/backup \
+  -H "Authorization: Bearer $DECREE_GO_SECRET" \
+  --data-binary 'The nightly backup finished.'
+# {"id":"20261005T073848.812166Z-734a8f","machine":"notify"}    (202 Accepted)
+```
+
+or over NATS, and follow its run, with the [`nats` CLI](https://github.com/nats-io/natscli) (the `nats` container publishes `127.0.0.1:4222`):
+
+```sh
+nats sub 'decree.runs.review.>' &                # every event of every review run
+nats pub decree.emit.review 'Ship release 1.4?' -H Nats-Msg-Id:release-1.4 \
+  -H traceparent:00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+# decree.runs.review.20261206T150201_123456Z-ab12cd.waiting  {"wait_id":"20261206T150201.123456Z-ab12cd.w1","options":["approve","reject"],…}
+nats pub decree.reply.review '{"to": "20261206T150201.123456Z-ab12cd.w1", "event": "approve", "note": "Ship it."}'
+# decree.runs.review.20261206T150201_123456Z-ab12cd.run_finished  {"state":"done",…}
+nats request decree.status '{"id": "20261206T150201.123456Z-ab12cd"}'
+```
+
+`notify` takes one run at a time and lets one message wait (`queue: 1`), and its script takes 30 s: three quick `POST /notify/…` show the third answered `503` with `Retry-After: 1`. Over NATS a full queue holds work back instead: messages stay in the stream, unfetched, until the queue has room. An agent connects to `http://127.0.0.1:8801/mcp` with `DECREE_GO_MCP_SECRET` ([MCP](#mcp)).
+
+### Without Compose
+
+A config in `.decree/decree-go.yml` needs no more than:
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/jtmckay/decree-go/main/decree-go.schema.json
@@ -45,16 +89,7 @@ docker run -d --name decree-go --restart unless-stopped --stop-timeout 15 \
 
 and `decree install && decree daemon` in the project, as the same user, to serve the socket and process what it queues (decree 0.6 installs a project's plugins before the daemon runs), on the host or in a container ([below](#running-it-in-docker)). Until the daemon serves `.decree/daemon.sock`, `POST`s answer `503` with `Retry-After`, and after the first 10 s `/healthz` is unhealthy.
 
-Then:
-
-```sh
-curl -sS -X POST http://127.0.0.1:8801/notify/backup \
-  -H "Authorization: Bearer $DECREE_GO_SECRET" \
-  --data-binary 'The nightly backup finished.'
-# {"id":"20261005T073848.812166Z-734a8f","machine":"notify"}    (202 Accepted)
-```
-
-Every key of the config, with its default, is in [SPEC.md §3](SPEC.md#3-configuration-decree-goyml) and in [`decree-go.schema.json`](decree-go.schema.json); [`example/.decree/decree-go.yml`](example/.decree/decree-go.yml) uses most of them. The config is reloaded when it changes, without restarting the daemon ([§8](SPEC.md#8-reloading-the-config)).
+Every key of the config, with its default, is in [SPEC.md §3](SPEC.md#3-configuration-decree-goyml) and in [`decree-go.schema.json`](decree-go.schema.json); [`example/.decree/decree-go.yml`](example/.decree/decree-go.yml) uses most of the HTTP ones, and [`example/.decree/decree-go.compose.yml`](example/.decree/decree-go.compose.yml) adds NATS and MCP. The config is reloaded when it changes, without restarting the daemon ([§8](SPEC.md#8-reloading-the-config)).
 
 ## Endpoints
 
@@ -173,7 +208,7 @@ endpoints:
 - **Requests.** A `status` or `read` endpoint may take a `nats:` source holding only `subject`, a concrete subject: plain request-reply, no stream or consumer. decree-go serves them as one NATS service, `decree-go`, with a service endpoint each, so `nats micro ls` finds them. A `status` request is `{"id": "<run id>"}` (the id is in the payload, since a run id holds a `.`), and its reply the same JSON as over HTTP; a `read` request is `{"path": "<below read.path>"}` or `{}`, and its reply the file's bytes, with `Content-Type`, `ETag` and `Last-Modified` headers, or the directory's listing. Errors carry the services API's `Nats-Service-Error` and `Nats-Service-Error-Code` headers, with the HTTP code that means the same: `400` (a bad payload or segment), `404` (no such run or file), `413` (a file over the server's `max_payload`), `500`.
 
 ```yaml
-  - nats: { subject: decree.runs.get }
+  - nats: { subject: decree.status }
     action: status
   - nats: { subject: decree.read.leases }
     action: read
@@ -181,7 +216,7 @@ endpoints:
 ```
 
 ```sh
-nats request decree.runs.get '{"id": "20261205T060511.812166Z-611573"}'
+nats request decree.status '{"id": "20261205T060511.812166Z-611573"}'
 nats request decree.read.leases '{"path": "a.json"}'
 nats micro info decree-go
 ```
@@ -212,12 +247,12 @@ A service that may ask for run status, and nothing else, is granted publish on t
       user: run-watcher
       password: $RUN_WATCHER_PASSWORD
       permissions: {
-        publish: { allow: ["decree.runs.get"] }  # this one request subject
+        publish: { allow: ["decree.status"] }  # this one request subject
         subscribe: { allow: ["_INBOX.>"] }       # the replies
       }
 ```
 
-decree-go's own user then needs to subscribe to `decree.runs.get` (and each other request subject) and to `$SRV.>`, for the service's discovery, and to publish its replies (`allow_responses: true`).
+decree-go's own user then needs to subscribe to `decree.status` (and each other request subject) and to `$SRV.>`, for the service's discovery, and to publish its replies (`allow_responses: true`).
 
 ## NATS egress
 
@@ -263,6 +298,44 @@ or, as a stream definition (`nats stream add --config decree-runs.json`):
 - **Each event once, within the duplicate window.** A replay repeats events near the cursor, and JetStream drops a repeated `Nats-Msg-Id` within the stream's `duplicate_window` (2 minutes by default). After a longer outage a repeat is stored again, so a consumer that must see each event once dedupes by `ce-id`.
 - **Falling behind.** When decree-go falls more than 1024 events behind, decree ends the stream with `events.overflow`, and decree-go subscribes again from its cursor. When pruning removed events before they were published, it logs a warning.
 - `nats.egress` takes effect only on restart.
+
+## NATS only
+
+A service that lives on NATS can start work, follow it, answer its question and ask for its status without any HTTP: a config with only NATS endpoints is valid and needs no bearer secret ([SPEC.md §15](SPEC.md#nats-only)). decree-go then serves only `/healthz`, on localhost, for the container's health check.
+
+```yaml
+listen: 127.0.0.1:8801   # /healthz only
+daemon: { enabled: false }
+nats:
+  url: nats://nats:4222
+  creds_env: DECREE_GO_NATS_CREDS
+  egress: { project: shop }
+endpoints:
+  - nats: { stream: DECREE, consumer: decree-go-review, subject: decree.emit.review }
+    message: { machine: review }
+  - nats: { stream: DECREE, consumer: decree-go-review-replies, subject: decree.reply.review }
+    action: reply
+  - nats: { subject: decree.status }
+    action: status
+```
+
+| Subject | Who publishes | What |
+| --- | --- | --- |
+| `decree.emit.review` | the service | A message to queue: its data is the body. Set `Nats-Msg-Id` so a retry is queued once. |
+| `decree.runs.review.<run>.<type>` | decree-go | Every event of every `review` run, the run id's `.` written as `_`, with `Nats-Msg-Id` and `ce-id` `<run>:<seq>`. |
+| `decree.reply.review` | the service | `{"to": "<wait id>", "event": "<option>", "note": "…"}`, answering a waiting run. |
+| `decree.status` | the service (a request) | `{"id": "<run id>"}`, answered with `decree status <id> --format json`. |
+
+A stream (`DECREE` here) must cover the emit, reply and egress subjects: `decree.emit.>`, `decree.reply.>` and `decree.runs.>`, as [`example/nats/stream.json`](example/nats/stream.json). Keep request subjects such as `decree.status` outside every stream: a stream stores a request published to its subjects and answers it with its own ack, which the requester takes for the reply.
+
+How a service follows a run and answers its wait:
+
+1. **Subscribe first** to `decree.runs.review.>` (a JetStream consumer of `DECREE` filtered on it, to miss nothing while the service is down), then publish its message to `decree.emit.review` with a `Nats-Msg-Id` of its own, so a retry is queued once.
+2. **Know the run by its trace.** Publish the message with a W3C `traceparent` header of a trace id of the service's own (`00-<32 hex>-<16 hex>-01`): it becomes the run's trace, and every event of the run carries it as `trace_id`, with the run id in `ce-subject`. Its events arrive in `seq` order; dedupe by `Nats-Msg-Id` (`<run>:<seq>`), since a restart of decree-go may repeat a few.
+3. **Answer its wait.** A `waiting` event (`decree.runs.review.<run>.waiting`) carries the `wait_id` and the `options`. Publish `{"to": "<wait_id>", "event": "approve"}` to `decree.reply.review`; decree refuses a second reply to one wait, and decree-go terms a redelivered one.
+4. **See it finish.** `run_finished` (`decree.runs.review.<run>.run_finished`) carries the final `state`. At any time, `nats request decree.status '{"id": "<run>"}'` answers the run's status.
+
+The NATS account's permissions are the only guard ([below](#nats-ingress)): grant publish on `decree.reply.review` only to the service that may approve reviews.
 
 ## MCP
 
@@ -323,12 +396,37 @@ decree's [SECURITY.md](https://github.com/jtmckay/decree/blob/main/SECURITY.md) 
 
 The image runs `decree-go -config /project/.decree/decree-go.yml`; arguments are added after it, as `-check` above. It needs the project's `.decree/` mounted at `/project/.decree`, read-only: decree-go needs no write access to `inbox/`, only permission to connect to the daemon's socket, `.decree/daemon.sock`, which means running as `inbox/`'s owner or in its group. So run both containers as one uid/gid (`--user`, uid 1000 by default), the owner of the project, and keep `.decree/` on a local volume or bind mount the two share on one host: a Unix socket does not cross a network filesystem. It listens on `0.0.0.0:8801` inside the container, its health check is `-healthcheck`, and it logs JSON lines on stderr.
 
-**The daemon runs in its own container.** The image sets `DECREE_GO_DAEMON=false`: `decree daemon` runs your machines' scripts, which need their own tools and the project read-write, so it does not belong in the container that takes requests. [`example/compose.yml`](example/compose.yml) runs both:
+**The daemon runs in its own container.** The image sets `DECREE_GO_DAEMON=false`: `decree daemon` runs your machines' scripts, which need their own tools and the project read-write, so it does not belong in the container that takes requests. [`example/compose.yml`](example/compose.yml) runs three:
 
-- **`api`**, this image, with `.decree/` read-only (a `read` endpoint needs nothing more), the secrets from a mode `600` `.env`, and the port on `127.0.0.1`;
-- **`daemon`**, built from [`example/daemon/Dockerfile`](example/daemon/Dockerfile): Ubuntu with decree `v0.6.3` and nothing your scripts need yet, which is yours to fill in. It runs `decree install && decree daemon`, serves the socket, mounts the whole project read-write and publishes no port.
+- **`nats`**, built from [`example/nats/`](example/nats): `nats-server` with JetStream, and the stream `DECREE` ([`stream.json`](example/nats/stream.json)), created at start when missing, since decree-go creates none. Its port is on `127.0.0.1` only, and it has no auth: give a production server users with the permissions [above](#nats-ingress).
+- **`decree`**, built from [`example/daemon/Dockerfile`](example/daemon/Dockerfile): Ubuntu with decree `v0.6.3` and nothing your scripts need yet, which is yours to fill in. It runs `decree install && decree daemon`, serves the socket, mounts the whole project read-write and publishes no port.
+- **`decree-go`**, this image, on [`.decree/decree-go.compose.yml`](example/.decree/decree-go.compose.yml) once `nats` is healthy, with `.decree/` read-only (a `read` endpoint needs nothing more), the secrets from a mode `600` `.env`, and the port on `127.0.0.1`.
 
-Both run as `1000:1000`. Copy `compose.yml` and `daemon/` to your project, and [`example/.decree/decree-go.yml`](example/.decree/decree-go.yml) into its `.decree/`, with the example machines in [`example/.decree/machines/`](example/.decree/machines) or your own. The example's `notify` takes one run at a time and lets one message wait (`queue: 1`), and its script takes 30 s, so three quick `POST /notify` show the third answered `503` with `Retry-After: 1`.
+`decree` and `decree-go` run as `1000:1000` and share `.decree/`. Copy `compose.yml`, `daemon/` and `nats/` to your project, and [`example/.decree/decree-go.compose.yml`](example/.decree/decree-go.compose.yml) into its `.decree/`, with the example machines in [`example/.decree/machines/`](example/.decree/machines) or your own.
+
+### One container, if you want it
+
+The image keeps the daemon off, because the daemon runs the project's scripts with their own tools and the project read-write. When one container suits you better, build your own image on it, with what your scripts need:
+
+```dockerfile
+FROM ghcr.io/jtmckay/decree-go:latest
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git jq \
+    && rm -rf /var/lib/apt/lists/*
+USER 1000:1000
+ENV DECREE_GO_DAEMON=true
+```
+
+and run it with the whole project mounted read-write (run `decree install` in the project once, after a checkout or an upgrade):
+
+```sh
+docker run -d --name decree --restart unless-stopped --stop-timeout 30 \
+  --user "$(id -u):$(id -g)" -v "$PWD:/project" \
+  -e DECREE_GO_SECRET -p 127.0.0.1:8801:8801 my-decree-go
+```
+
+decree-go then supervises `decree daemon`, restarting it with back-off, and stops it on SIGTERM ([SPEC.md §5](SPEC.md#5-the-daemon)). **The cost:** the network-facing process now has write access to the whole project, and shares a container with every tool your scripts use, so a flaw in decree-go, or in anything it links, reaches the project's files and those tools, where the two-container layout leaves it able only to connect to the socket and read `.decree/`.
 
 The config's directory is mounted, not the file, so editing `.decree/decree-go.yml` reloads it ([SPEC.md §8](SPEC.md#8-reloading-the-config)).
 
@@ -351,6 +449,6 @@ decree-go -check && decree-go   # from the project directory; listens on 127.0.0
 gofmt -l . && go vet ./... && go test -race ./...
 ```
 
-Handler tests use a stub `decree` and a stub of its daemon's socket (`internal/decreetest`); the end-to-end test (`TestEndToEnd`) uses the real ones, and is skipped with a note when `decree` (0.6.3 or newer) is not on `PATH`. It builds its temp project in decree 0.6's layout: `machines/<name>/machine.yml`, scripts in `machines/<name>/scripts/`, and a `reply` state answered through an `action: reply` endpoint, and checks typed params, `Idempotency-Key`, a full queue's `503` and that no request runs `decree`.
+Handler tests use a stub `decree` and a stub of its daemon's socket (`internal/decreetest`); the end-to-end tests use the real ones, and are skipped with a note when `decree` (0.6.3 or newer) is not on `PATH`. They build their temp project in decree 0.6's layout: `machines/<name>/machine.yml`, scripts in `machines/<name>/scripts/`. `TestEndToEnd` covers HTTP: a `reply` state answered through an `action: reply` endpoint, typed params, `Idempotency-Key`, a full queue's `503` and that no request runs `decree`. `TestEndToEndNATS` covers HTTP, NATS and MCP together, against the real daemon and an in-process JetStream, with decree-go killed and restarted mid-stream: nothing is lost, nothing runs twice, a full queue holds work back, and a NATS-only deployment starts, follows, answers and asks about a run. Run `go test -race -v -run TestEndToEndNATS ./cmd/decree-go` to see each case in its log.
 
 This repository is built by decree itself: the `develop` machine's order files, in `.decree/machines/develop/order/`, implement SPEC.md one section at a time, with a Go gate (`gofmt`, `go vet`, `go test -race`). `decree daemon` runs them; `decree status` shows what ran.

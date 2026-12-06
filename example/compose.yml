@@ -1,59 +1,91 @@
-# decree-go in front of the decree project in this directory, and the
-# `decree daemon` that processes what it queues. Copy this file and daemon/
-# to your project, and .decree/decree-go.yml into its .decree/ (with the
-# example machines in .decree/machines/, or your own), then:
+# decree-go in front of the decree project in this directory, with HTTP,
+# NATS and MCP together: three containers.
+#
+#   nats       NATS with JetStream, and the stream DECREE (nats/)
+#   decree     `decree install && decree daemon`: runs the machines' scripts
+#   decree-go  takes HTTP requests, NATS messages and MCP tool calls, and
+#              publishes every run event to NATS
+#
+# Copy this file, daemon/ and nats/ to your project, and .decree/decree-go.compose.yml
+# into its .decree/ (with the example machines in .decree/machines/, or your
+# own), then:
 #
 #   printf '%s=%s\n' \
 #     DECREE_GO_SECRET "$(openssl rand -hex 32)" \
-#     DECREE_GO_APPROVE_SECRET "$(openssl rand -hex 32)" \
-#     DECREE_GO_READ_SECRET "$(openssl rand -hex 32)" \
-#     COMFY_SECRET "$(openssl rand -hex 32)" > .env
+#     DECREE_GO_MCP_SECRET "$(openssl rand -hex 32)" > .env
 #   chmod 600 .env
-#   docker compose run --rm api -check
+#   docker compose run --rm --no-deps decree-go -check
 #   docker compose up -d
 #   docker compose logs -f
 
 services:
-  # Takes the requests. It can only queue messages, through the daemon's
-  # socket, and read what a read endpoint serves: .decree/ is read-only, and
-  # nothing else of the project is mounted. It writes nothing into .decree/.
-  api:
-    image: ghcr.io/jtmckay/decree-go:latest
+  nats:
+    build: ./nats
     restart: unless-stopped
-    # On SIGTERM it finishes in-flight requests, for up to 10 s.
-    stop_grace_period: 15s
-    # One uid/gid for both containers: the owner of this directory, `id -u`:`id -g`.
-    # The daemon gives .decree/daemon.sock inbox/'s owner and group, so
-    # connecting to it takes running as inbox/'s owner or in its group.
-    user: "1000:1000"
     volumes:
-      # A local bind mount, shared with the daemon on this host: a Unix
-      # socket does not cross a network filesystem.
-      - ./.decree:/project/.decree:ro
+      - nats-data:/data
     ports:
-      # Localhost only; put a TLS reverse proxy in front of it.
-      - 127.0.0.1:8801:8801
-    # Each secret_env of .decree/decree-go.yml, read from .env.
-    environment:
-      DECREE_GO_SECRET: ${DECREE_GO_SECRET:?set it in .env}
-      DECREE_GO_APPROVE_SECRET: ${DECREE_GO_APPROVE_SECRET:?set it in .env}
-      DECREE_GO_READ_SECRET: ${DECREE_GO_READ_SECRET:?set it in .env}
-      COMFY_SECRET: ${COMFY_SECRET:?set it in .env}
-      # Serve GET /openapi.json (no auth; it lists every path).
-      # DECREE_GO_OPENAPI: "true"
+      # Localhost only, for the services that publish and subscribe on this
+      # host; others join the compose network.
+      - 127.0.0.1:4222:4222
+    healthcheck:
+      test: ["CMD", "nats", "-s", "nats://127.0.0.1:4222", "stream", "info", "DECREE"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   # Runs the machines' scripts: build daemon/Dockerfile with what they need.
   # It sees the whole project, read-write, and publishes no port.
-  daemon:
+  decree:
     build: ./daemon
     restart: unless-stopped
     # On SIGTERM decree interrupts the running script and records it as
     # interrupted; give it time before the SIGKILL.
     stop_grace_period: 30s
-    # The same uid/gid as the api's: see above.
+    # One uid/gid for decree and decree-go: the owner of this directory,
+    # `id -u`:`id -g`. The daemon gives .decree/daemon.sock inbox/'s owner and
+    # group, so connecting to it takes running as inbox/'s owner or in its group.
     user: "1000:1000"
     # decree 0.6 installs the project's plugins before the daemon runs;
     # exec hands the shell's pid, and so the SIGTERM, to the daemon.
     entrypoint: ["sh", "-c", "decree install && exec decree daemon --interval 2s"]
     volumes:
       - .:/project
+      # The .decree/ decree-go mounts: a local bind mount, shared on this
+      # host, since a Unix socket does not cross a network filesystem.
+      - ./.decree:/project/.decree
+
+  # Takes the requests. It can only queue messages and replies, through the
+  # daemon's socket, and read run status: .decree/ is read-only, and nothing
+  # else of the project is mounted. It writes nothing into .decree/.
+  decree-go:
+    image: ghcr.io/jtmckay/decree-go:latest
+    restart: unless-stopped
+    # On SIGTERM it stops fetching, finishes in-flight requests and emits for
+    # up to 10 s, and stores the egress cursor.
+    stop_grace_period: 15s
+    # The same uid/gid as decree's: see above.
+    user: "1000:1000"
+    entrypoint: ["decree-go", "-config", "/project/.decree/decree-go.compose.yml"]
+    healthcheck:
+      test: ["CMD", "decree-go", "-config", "/project/.decree/decree-go.compose.yml", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+    depends_on:
+      # Egress checks at start that a stream covers decree.runs.>.
+      nats:
+        condition: service_healthy
+    volumes:
+      - ./.decree:/project/.decree:ro
+    ports:
+      # Localhost only; put a TLS reverse proxy in front of it.
+      - 127.0.0.1:8801:8801
+    # Each secret of .decree/decree-go.compose.yml, read from .env.
+    environment:
+      DECREE_GO_SECRET: ${DECREE_GO_SECRET:?set it in .env}
+      DECREE_GO_MCP_SECRET: ${DECREE_GO_MCP_SECRET:?set it in .env}
+      # Serve GET /openapi.json (no auth; it lists every path).
+      # DECREE_GO_OPENAPI: "true"
+
+volumes:
+  nats-data:

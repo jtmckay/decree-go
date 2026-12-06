@@ -1,0 +1,53 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jtmckay/decree-go/main/decree-go.schema.json
+# decree-go for compose.yml: HTTP, NATS and MCP together, in front of the
+# daemon in its own container. decree-go.yml beside it is the HTTP example of
+# SPEC.md §3; this one adds a NATS server (the compose service nats, whose
+# stream DECREE holds decree.emit.>, decree.reply.> and decree.runs.>).
+listen: 127.0.0.1:8801 # the image's DECREE_GO_LISTEN, 0.0.0.0:8801, overrides it
+secret_env: DECREE_GO_SECRET # the HTTP endpoints' bearer secret
+decree: decree
+
+daemon:
+  enabled: false # `decree daemon` runs in the decree container
+
+nats:
+  url: nats://nats:4222 # add creds_env: DECREE_GO_NATS_CREDS for a server with auth
+  # Every run event on decree.runs.<machine>.<run>.<type>, the run id's
+  # dots written as _, deduped by JetStream on Nats-Msg-Id <run>:<seq>.
+  egress:
+    project: example # its cursor's key in the KV bucket DECREE_GO_CURSORS
+
+# An agent's tools on POST/GET/DELETE /mcp, on its own secret,
+# DECREE_GO_MCP_SECRET: notify__title and review (the HTTP emit endpoints
+# below) and run_status. Name review in reply_machines only if a model may
+# answer every review: mcp: { reply_machines: [review] }
+mcp: {}
+
+endpoints:
+  # HTTP: notify takes one run at a time and lets one message wait (queue: 1):
+  # while it is full, a POST is a 503 with Retry-After, and nothing is queued.
+  - path: /notify/{title}
+    patterns:
+      title: "[A-Za-z0-9 _.-]{1,80}"
+    message:
+      machine: notify
+      params: { title: "{{title}}", priority: high }
+
+  - path: /review
+    message: { machine: review }
+
+  # NATS: a message on decree.emit.review starts a review. The consumer is
+  # created when missing; it fetches only while review's queue has room, so a
+  # full queue holds messages back in the stream instead of failing them.
+  - nats: { stream: DECREE, consumer: decree-go-review, subject: decree.emit.review }
+    message: { machine: review }
+
+  # A reply to a waiting review: { "to": "<wait id>", "event": "approve", "note": "…" }.
+  # Whoever may publish here approves reviews: grant it to one service only.
+  - nats: { stream: DECREE, consumer: decree-go-review-replies, subject: decree.reply.review }
+    action: reply
+
+  # A request { "id": "<run id>" } answers the run's status, as
+  # `decree status <id> --format json` prints it. Outside the stream.
+  - nats: { subject: decree.status }
+    action: status

@@ -1,0 +1,14 @@
+{
+  "name": "DECREE",
+  "subjects": ["decree.emit.>", "decree.reply.>", "decree.runs.>"],
+  "retention": "limits",
+  "storage": "file",
+  "discard": "old",
+  "max_consumers": -1,
+  "max_msgs": -1,
+  "max_bytes": -1,
+  "max_msg_size": -1,
+  "max_age": 604800000000000,
+  "duplicate_window": 120000000000,
+  "num_replicas": 1
+}
