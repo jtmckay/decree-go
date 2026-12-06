@@ -22,7 +22,7 @@
 
 ARG DECREE_TAG=v0.6.3
 
-FROM golang:1.22-bookworm AS build
+FROM golang:1.26-bookworm AS build
 ARG DECREE_TAG
 # The release's own install.sh fetches its static Linux x86-64 binary and checks its sha256.
 RUN curl -fsSL -o /tmp/install.sh "https://github.com/jtmckay/decree/releases/download/${DECREE_TAG}/install.sh" \

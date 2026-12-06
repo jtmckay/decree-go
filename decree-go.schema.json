@@ -5,7 +5,9 @@
   "description": "The config of decree-go, the HTTP front door of a decree 0.6.3 project (SPEC.md §3). Every key is optional except `endpoints`, each endpoint's `path`, an emit endpoint's `message.machine`, a reply endpoint's `reply.to` and `reply.event`, a read endpoint's `read.machine`, and a resolvable secret. This schema checks the shape; `decree-go -check` checks the rest: that paths do not conflict, patterns compile, placeholders are path parameters, machines and their data exist, secrets are set, and decree runs. GET /openapi.json is switched by the environment variable DECREE_GO_OPENAPI, not by this file.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["endpoints"],
+  "required": [
+    "endpoints"
+  ],
   "properties": {
     "project": {
       "type": "string",
@@ -87,11 +89,56 @@
         }
       }
     },
+    "nats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ],
+      "description": "The one NATS connection every NATS endpoint fetches through (SPEC.md §15). Required when an endpoint has a `nats:` source. Takes effect only on restart: a reload that changes it logs a warning.",
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The NATS server, or a comma-separated list of them: nats://, tls://, ws:// or wss://.",
+          "examples": [
+            "nats://nats:4222"
+          ]
+        },
+        "creds_env": {
+          "$ref": "#/$defs/envName",
+          "description": "The environment variable holding a user credentials file's contents (its JWT and nkey seed). Not with nkey_env."
+        },
+        "nkey_env": {
+          "$ref": "#/$defs/envName",
+          "description": "The environment variable holding a user nkey seed. Not with creds_env."
+        },
+        "tls_ca": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A PEM file of the CAs that sign the server's certificate, relative to this file."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "default": "decree-go",
+          "description": "The connection's name, as the server shows it."
+        }
+      },
+      "not": {
+        "required": [
+          "creds_env",
+          "nkey_env"
+        ]
+      }
+    },
     "endpoints": {
       "type": "array",
       "minItems": 1,
-      "description": "The endpoints: each turns an authenticated POST into a decree message, sent to the daemon's socket as `emit` (action: emit), or into a reply to a run waiting in a reply state, sent as the socket's `reply` (action: reply); or serves an authenticated GET from one machine's state/ folder, read-only (action: read).",
-      "items": { "$ref": "#/$defs/endpoint" }
+      "description": "The endpoints: each turns an authenticated POST into a decree message, sent to the daemon's socket as `emit` (action: emit), or into a reply to a run waiting in a reply state, sent as the socket's `reply` (action: reply); or serves an authenticated GET from one machine's state/ folder, read-only (action: read). An endpoint with a `nats:` source in place of `path` takes its messages from a JetStream durable pull consumer instead (SPEC.md §15).",
+      "items": {
+        "$ref": "#/$defs/endpoint"
+      }
     }
   },
   "$defs": {
@@ -99,7 +146,12 @@
       "type": "string",
       "pattern": "^[0-9]*[1-9][0-9]*[smhd]$",
       "description": "decree's duration format: a positive whole number and s, m, h or d.",
-      "examples": ["2s", "60s", "5m", "1d"]
+      "examples": [
+        "2s",
+        "60s",
+        "5m",
+        "1d"
+      ]
     },
     "envName": {
       "type": "string",
@@ -109,34 +161,61 @@
     "endpoint": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["path"],
-      "description": "One endpoint: POST <path> emits a message for one machine (action: emit, the default, with `message`), or replies to a run waiting in a reply state (action: reply, with `reply`); or GET <path> serves files from one machine's state/ folder, read-only (action: read, with `read`).",
-      "oneOf": [
-        {
-          "properties": { "action": { "const": "emit" } },
-          "required": ["message"],
-          "not": { "anyOf": [{ "required": ["reply"] }, { "required": ["read"] }] }
-        },
-        {
-          "required": ["action", "reply"],
-          "properties": { "action": { "const": "reply" } },
-          "not": { "anyOf": [{ "required": ["message"] }, { "required": ["read"] }] }
-        },
-        {
-          "required": ["action", "read"],
-          "properties": { "action": { "const": "read" } },
-          "not": { "anyOf": [{ "required": ["message"] }, { "required": ["reply"] }, { "required": ["body"] }] }
-        }
-      ],
+      "description": "One endpoint: POST <path> emits a message for one machine (action: emit, the default, with `message`), or replies to a run waiting in a reply state (action: reply, with `reply`); or GET <path> serves files from one machine's state/ folder, read-only (action: read, with `read`). With `nats:` in place of `path`, each message of a JetStream consumer is emitted (with `message`) or, for action: reply, is a reply whose payload is {\"to\", \"event\", \"note\"}.",
       "properties": {
         "path": {
           "type": "string",
           "pattern": "^/[A-Za-z0-9._\\-/{}]+$",
-          "description": "`/` followed by literal segments and `{name}` segments, one full segment per parameter (`\\w+`). No `..`, no empty segments, and neither /healthz nor /openapi.json, nor a path under them: both are reserved. One trailing slash on a request is ignored.",
-          "examples": ["/notify", "/notify/{title}", "/comfy/{type}/{name}", "/approve/{wait_id}"]
+          "description": "`/` followed by literal segments and `{name}` segments, one full segment per parameter (`\\w+`). No `..`, no empty segments, and neither /healthz nor /openapi.json, nor a path under them: both are reserved. One trailing slash on a request is ignored. Not with `nats`.",
+          "examples": [
+            "/notify",
+            "/notify/{title}",
+            "/comfy/{type}/{name}",
+            "/approve/{wait_id}"
+          ]
+        },
+        "nats": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stream",
+            "consumer",
+            "subject"
+          ],
+          "description": "A NATS source in place of `path`: a durable pull consumer of a JetStream stream, created when missing. Messages are fetched only when the machine's credit gate has room, and acked once decree answers an id. No `path`, `secret_env`, `patterns` or `body`: the NATS account's publish permissions are the only guard on who may send to the subject.",
+          "properties": {
+            "stream": {
+              "type": "string",
+              "pattern": "^[^\\s.*>/\\\\]+$",
+              "description": "The JetStream stream, which must exist. It names the idempotency key: nats:<stream>:<Nats-Msg-Id or stream sequence>."
+            },
+            "consumer": {
+              "type": "string",
+              "pattern": "^[^\\s.*>/\\\\]+$",
+              "description": "The durable pull consumer, created when missing, its filter subject kept to `subject`."
+            },
+            "subject": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The consumer's filter subject. A reply endpoint's has no wildcard, so each machine's replies have their own subject and publish permission.",
+              "examples": [
+                "orders.*.created",
+                "decree.reply.deploy"
+              ]
+            },
+            "dead_letter": {
+              "type": "string",
+              "pattern": "^[^*>\\s]+$",
+              "description": "Optional: a concrete subject a message decree refuses (-32602) is published to, with its headers, before it is termed."
+            }
+          }
         },
         "action": {
-          "enum": ["emit", "reply", "read"],
+          "enum": [
+            "emit",
+            "reply",
+            "read"
+          ],
           "default": "emit",
           "description": "`emit` (the default) queues a new message through the socket's `emit` (202, or 503 with Retry-After when its queue is full or decree is not reachable), and requires `message`. `reply` replies to a run waiting in a reply state through the socket's `reply`, and requires `reply`. `read` answers GET and HEAD with files from one machine's state/ folder, and requires `read`; it never runs decree. None takes another's key, and `read` takes no `body`."
         },
@@ -147,17 +226,28 @@
         "patterns": {
           "type": "object",
           "description": "A Go RE2 regular expression per path parameter, anchored automatically, replacing the default: `[A-Za-z0-9._-]{1,128}` for a parameter a reply endpoint uses in `reply.to` (wait ids contain dots), `[A-Za-z0-9_\\-!]+` for any other. A parameter that does not fully match is a 400, never repaired.",
-          "propertyNames": { "pattern": "^\\w+$" },
-          "additionalProperties": { "type": "string", "minLength": 1 }
+          "propertyNames": {
+            "pattern": "^\\w+$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "body": {
-          "enum": ["required", "optional", "none"],
+          "enum": [
+            "required",
+            "optional",
+            "none"
+          ],
           "description": "`required` (the default for emit): a blank body is a 400. `optional` (the default for reply): an empty body is allowed. `none`: any body is a 400. A body must be UTF-8. An emit endpoint's body reaches decree as the message body, never read as frontmatter; a reply endpoint's is the note, passed unchanged."
         },
         "message": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["machine"],
+          "required": [
+            "machine"
+          ],
           "description": "The message an emit endpoint queues. Not allowed with action: reply.",
           "properties": {
             "machine": {
@@ -167,9 +257,42 @@
             },
             "params": {
               "type": "object",
-              "description": "Values for the machine's `data`, sent as the socket's emit params, each converted to the type the data gives it. Each key must be in the machine's data and each literal match its type. A string may hold `{{name}}` placeholders for path parameters, for data of any type: each request converts the substituted value, and one that does not convert is a 400 naming the param. Every path parameter must be used.",
+              "description": "Values for the machine's `data`, sent as the socket's emit params, each converted to the type the data gives it. Each key must be in the machine's data and each literal match its type. A string may hold `{{name}}` placeholders for path parameters, for data of any type: each request converts the substituted value, and one that does not convert is a 400 naming the param. Every path parameter must be used. A NATS endpoint's param may instead take a subject token: { from: subject_token, index, pattern }, which must declare a pattern; a token that does not match is refused as -32602.",
               "additionalProperties": {
-                "type": ["string", "integer", "boolean"]
+                "anyOf": [
+                  {
+                    "type": [
+                      "string",
+                      "integer",
+                      "boolean"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "from",
+                      "index",
+                      "pattern"
+                    ],
+                    "description": "A NATS endpoint's param from a subject token.",
+                    "properties": {
+                      "from": {
+                        "const": "subject_token"
+                      },
+                      "index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "The token's position, from 0."
+                      },
+                      "pattern": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "The token must fully match it (anchored automatically)."
+                      }
+                    }
+                  }
+                ]
               }
             }
           }
@@ -177,30 +300,44 @@
         "reply": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["to", "event"],
+          "required": [
+            "to",
+            "event"
+          ],
           "description": "The reply a reply endpoint sends through the socket's `reply`: `to`, `event`, and the body as the note. Not allowed with action: emit. Every path parameter must be used in `to` or `event`.",
           "properties": {
             "to": {
               "type": "string",
               "minLength": 1,
               "description": "The wait id, or run id, of the run waiting in a reply state, usually a placeholder such as '{{wait_id}}'.",
-              "examples": ["{{wait_id}}"]
+              "examples": [
+                "{{wait_id}}"
+              ]
             },
             "event": {
               "type": "string",
               "anyOf": [
-                { "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*$" },
-                { "pattern": "\\{\\{\\w+\\}\\}" }
+                {
+                  "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*$"
+                },
+                {
+                  "pattern": "\\{\\{\\w+\\}\\}"
+                }
               ],
               "description": "The event the run takes. A literal must match decree's event-name pattern `^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*$`; it may instead hold a `{{name}}` placeholder.",
-              "examples": ["approve", "reject"]
+              "examples": [
+                "approve",
+                "reject"
+              ]
             }
           }
         },
         "read": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["machine"],
+          "required": [
+            "machine"
+          ],
           "description": "What a read endpoint serves, read-only: a file or directory under `.decree/machines/<machine>/state/`. A directory is listed as JSON; without path parameters, GET <path>/<rest> serves what lies below it. Nothing outside the machine's state/ folder is reachable, and names starting with a dot are never served or listed. Not allowed with action: emit or reply.",
           "properties": {
             "machine": {
@@ -212,10 +349,175 @@
               "type": "string",
               "pattern": "^([A-Za-z0-9_-]|\\{\\{\\w+\\}\\})([A-Za-z0-9._-]|\\{\\{\\w+\\}\\})*(/([A-Za-z0-9_-]|\\{\\{\\w+\\}\\})([A-Za-z0-9._-]|\\{\\{\\w+\\}\\})*)*$",
               "description": "Relative to the state/ folder; by default the whole folder. Segments match `[A-Za-z0-9._-]+` and none starts with a dot. It may hold `{{name}}` placeholders for path parameters, and every path parameter must be used. It need not exist at startup.",
-              "examples": ["status/leases", "status/leases/{{id}}.json", "health.json"]
+              "examples": [
+                "status/leases",
+                "status/leases/{{id}}.json",
+                "health.json"
+              ]
             }
           }
         }
+      },
+      "if": {
+        "required": [
+          "nats"
+        ]
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "required": [
+                "secret_env"
+              ]
+            },
+            {
+              "required": [
+                "patterns"
+              ]
+            },
+            {
+              "required": [
+                "body"
+              ]
+            },
+            {
+              "required": [
+                "read"
+              ]
+            },
+            {
+              "required": [
+                "reply"
+              ]
+            }
+          ]
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "action": {
+                "const": "emit"
+              }
+            },
+            "required": [
+              "message"
+            ]
+          },
+          {
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "const": "reply"
+              },
+              "nats": {
+                "properties": {
+                  "subject": {
+                    "pattern": "^[^*>\\s]+$"
+                  }
+                }
+              }
+            },
+            "not": {
+              "required": [
+                "message"
+              ]
+            }
+          }
+        ]
+      },
+      "else": {
+        "required": [
+          "path"
+        ],
+        "oneOf": [
+          {
+            "properties": {
+              "action": {
+                "const": "emit"
+              }
+            },
+            "required": [
+              "message"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "reply"
+                  ]
+                },
+                {
+                  "required": [
+                    "read"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "required": [
+              "action",
+              "reply"
+            ],
+            "properties": {
+              "action": {
+                "const": "reply"
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "message"
+                  ]
+                },
+                {
+                  "required": [
+                    "read"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "required": [
+              "action",
+              "read"
+            ],
+            "properties": {
+              "action": {
+                "const": "read"
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "message"
+                  ]
+                },
+                {
+                  "required": [
+                    "reply"
+                  ]
+                },
+                {
+                  "required": [
+                    "body"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
       }
     }
   }

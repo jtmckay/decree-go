@@ -123,6 +123,13 @@ func newFixture(t *testing.T, cfg string) *fixture {
 // newFixtureWith is newFixture with the Server built with opts.
 func newFixtureWith(t *testing.T, cfg string, opts Options) *fixture {
 	t.Helper()
+	return newFixtureHook(t, cfg, opts, nil)
+}
+
+// newFixtureHook is newFixtureWith with hook run on the stub socket before
+// the client connects. With a hook, it does not wait for the credits.
+func newFixtureHook(t *testing.T, cfg string, opts Options, hook func(*decreetest.Socket)) *fixture {
+	t.Helper()
 	proj := t.TempDir()
 	write(t, config.MachineFile(proj, "notify"), notifyMachine)
 	write(t, config.MachineFile(proj, "comfy_image"), comfyMachine)
@@ -145,6 +152,9 @@ func newFixtureWith(t *testing.T, cfg string, opts Options) *fixture {
 		t.Fatalf("config invalid:\n%v", errs)
 	}
 	sock := decreetest.ServeSocket(t, c.ProjectDir)
+	if hook != nil {
+		hook(sock)
+	}
 	if opts.Socket == nil {
 		opts.Socket = startClient(t, sock.Path)
 	}
@@ -155,6 +165,9 @@ func newFixtureWith(t *testing.T, cfg string, opts Options) *fixture {
 	srv.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	f := &fixture{srv: srv, stub: stub, sock: sock, client: opts.Socket, proj: c.ProjectDir, path: path, cfg: c}
 	for _, m := range srv.emitMachines() {
+		if hook != nil {
+			break
+		}
 		waitFor(t, "the credits of "+m, func() bool { _, _, ok := f.client.Available(m); return ok })
 	}
 	return f

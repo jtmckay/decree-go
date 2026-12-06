@@ -33,6 +33,7 @@ type Socket struct {
 	keys     map[string]string
 	replied  map[string]bool
 	fail     map[string]*RPCError
+	failNext map[string][]*RPCError
 	delay    map[string]time.Duration
 	requests []Request
 	n        int
@@ -43,6 +44,8 @@ type Socket struct {
 type Request struct {
 	Method string
 	Params json.RawMessage
+	// Received is when it arrived.
+	Received time.Time
 	// Answer is the result or error it answered, as sent; nil until then.
 	Answer json.RawMessage
 	// Answered is when it was answered.
@@ -81,14 +84,15 @@ func ServeSocket(t testing.TB, projectDir string, machines ...string) *Socket {
 		t.Fatal(err)
 	}
 	s := &Socket{
-		Path:    filepath.Join(dir, "daemon.sock"),
-		conns:   map[*sockConn]bool{},
-		bounds:  map[string]int{},
-		queued:  map[string]int{},
-		keys:    map[string]string{},
-		replied: map[string]bool{},
-		fail:    map[string]*RPCError{},
-		delay:   map[string]time.Duration{},
+		Path:     filepath.Join(dir, "daemon.sock"),
+		conns:    map[*sockConn]bool{},
+		bounds:   map[string]int{},
+		queued:   map[string]int{},
+		keys:     map[string]string{},
+		replied:  map[string]bool{},
+		fail:     map[string]*RPCError{},
+		failNext: map[string][]*RPCError{},
+		delay:    map[string]time.Duration{},
 	}
 	if len(machines) > 0 {
 		s.machines = map[string]bool{}
@@ -194,6 +198,16 @@ func (s *Socket) Fail(method string, err *RPCError) {
 		return
 	}
 	s.fail[method] = err
+}
+
+// FailNext makes the next n calls of method answer err, then answer as
+// before.
+func (s *Socket) FailNext(method string, err *RPCError, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := 0; i < n; i++ {
+		s.failNext[method] = append(s.failNext[method], err)
+	}
 }
 
 // SetDelay makes every later call of method wait d before it answers.
@@ -320,7 +334,7 @@ func (s *Socket) serve(c *sockConn) {
 		s.mu.Lock()
 		d := s.delay[req.Method]
 		i := len(s.requests)
-		s.requests = append(s.requests, Request{Method: req.Method, Params: req.Params})
+		s.requests = append(s.requests, Request{Method: req.Method, Params: req.Params, Received: time.Now()})
 		s.mu.Unlock()
 		if d > 0 {
 			time.Sleep(d)
@@ -352,6 +366,10 @@ func (s *Socket) serve(c *sockConn) {
 func (s *Socket) answer(c *sockConn, method string, raw json.RawMessage) (any, *RPCError, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if q := s.failNext[method]; len(q) > 0 {
+		s.failNext[method] = q[1:]
+		return nil, q[0], ""
+	}
 	if e, ok := s.fail[method]; ok {
 		return nil, e, ""
 	}

@@ -28,7 +28,16 @@ type health struct {
 	OK     bool         `json:"ok"`
 	Daemon daemonHealth `json:"daemon"`
 	Socket socketHealth `json:"socket"`
+	// NATS is the NATS connection, present when the config has a nats:
+	// block.
+	NATS   *natsHealth  `json:"nats,omitempty"`
 	Config configHealth `json:"config"`
+}
+
+// natsHealth is the connection the NATS endpoints fetch through.
+type natsHealth struct {
+	Connected bool       `json:"connected"`
+	Since     *time.Time `json:"since"`
 }
 
 // socketHealth is the connection to decree's socket, which every emit and
@@ -37,6 +46,9 @@ type socketHealth struct {
 	// Path is the socket, relative to the project.
 	Path      string `json:"path"`
 	Connected bool   `json:"connected"`
+	// Ready is whether it is connected and its credits.watch succeeded,
+	// so the credit gate holds decree's counts.
+	Ready bool `json:"ready"`
 	// Since is when it connected or was lost; null before it first
 	// connected.
 	Since *time.Time `json:"since"`
@@ -102,18 +114,29 @@ func (l *Live) health() health {
 	if sock := l.Server().opts.Socket; sock != nil {
 		connected, since := sock.State()
 		h.Socket.Connected = connected
+		h.Socket.Ready = connected && sock.Ready()
 		if !since.IsZero() {
 			s := since.UTC()
 			h.Socket.Since = &s
 		}
 	}
 	h.Socket.Grace = time.Since(l.started) < l.boot.Daemon.Grace.Std()
+	natsOK := true
+	if l.NATS != nil {
+		connected, since := l.NATS()
+		h.NATS = &natsHealth{Connected: connected}
+		if !since.IsZero() {
+			s := since.UTC()
+			h.NATS.Since = &s
+		}
+		natsOK = connected || h.Socket.Grace
+	}
 	loadedAt, err := l.ConfigState()
 	h.Config.LoadedAt = loadedAt.UTC()
 	if err != nil {
 		msg := err.Error()
 		h.Config.Error = &msg
 	}
-	h.OK = (!h.Daemon.Enabled || h.Daemon.Running) && (h.Socket.Connected || h.Socket.Grace) && err == nil
+	h.OK = (!h.Daemon.Enabled || h.Daemon.Running) && (h.Socket.Ready || h.Socket.Grace) && natsOK && err == nil
 	return h
 }

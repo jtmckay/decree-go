@@ -86,6 +86,9 @@ func newServer(c *config.Config, b *budgets, opts Options) (*Server, error) {
 		opts:        opts,
 	}
 	for _, ce := range c.Endpoints {
+		if ce.NATS != nil {
+			continue // served by the NATS ingress, not over HTTP
+		}
 		e, err := newEndpoint(c, ce)
 		if err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ce.Path, err)
@@ -108,7 +111,8 @@ func newServer(c *config.Config, b *budgets, opts Options) (*Server, error) {
 	}
 	if sock := opts.Socket; sock != nil {
 		sock.SetMaxInFlight(c.Limits.MaxInFlight)
-		sock.Watch(s.emitMachines())
+		// HTTP and NATS endpoints draw from one count per machine.
+		sock.Watch(c.EmitMachines())
 	}
 	return s, nil
 }

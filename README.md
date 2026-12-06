@@ -1,6 +1,6 @@
 # decree-go
 
-decree-go is the HTTP front door of a [decree](https://github.com/jtmckay/decree) 0.6.3 project. Endpoints defined in one YAML file turn authenticated `POST`s into decree messages, always handed to the running daemon over its socket, `.decree/daemon.sock`, so ids, durable writes, validation of the machine and its typed `params`, idempotency keys, queue bounds and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through the socket's `reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status. It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
+decree-go is the HTTP and NATS front door of a [decree](https://github.com/jtmckay/decree) 0.6.3 project. Endpoints defined in one YAML file turn authenticated `POST`s into decree messages, always handed to the running daemon over its socket, `.decree/daemon.sock`, so ids, durable writes, validation of the machine and its typed `params`, idempotency keys, queue bounds and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through the socket's `reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status. An endpoint can also take its messages from a NATS JetStream consumer ([below](#nats-ingress)). It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
 
 ## Install
 
@@ -65,6 +65,8 @@ Every configured endpoint takes `Authorization: Bearer <secret>`, and has an `ac
 
 **`503` and `Retry-After: 1`** mean nothing was queued; try again later: the machine's `queue` is full (decree-go keeps decree's credits for each machine, and answers at once when they are spent, never waiting), or decree is not reachable or did not answer within 10 s. A machine without a `queue` takes at most `limits.max_in_flight` (64) emits in flight.
 
+**A `503` after a timeout or a dropped connection does not mean nothing was queued.** decree may have queued the message before its answer was lost. So send an `Idempotency-Key` on every `emit` you might retry.
+
 **`Idempotency-Key`.** An `emit` request may name itself with an `Idempotency-Key` header (1 to 255 printable ASCII characters): decree-go sends it to decree as `http:<endpoint path>:<key>`, and a repeat within 24 hours queues nothing and answers the first `202` and id. The response echoes the header. So a client that saw no answer, or a `503` after a timeout, sends again safely:
 
 ```sh
@@ -120,10 +122,58 @@ Besides the endpoints ([§7](SPEC.md#7-health-and-openapi)):
 
 | Endpoint | Auth | Does |
 | --- | --- | --- |
-| `GET /healthz` | none | Always served. 200 `{"ok": true, "daemon": {"enabled", "running", "pid", "restarts", "since"}, "socket": {"path": ".decree/daemon.sock", "connected", "since", "grace"}, "config": {"loaded_at", "error": null}}`. 503 with the same body when the daemon is enabled but not running, decree's socket is not connected after the start-up grace period (`daemon.grace`, 10 s), or the last config reload failed. Exempt from rate limits. `decree-go -healthcheck` requests it, for container health checks with no curl. |
-| `GET /openapi.json` | none | Served only when `DECREE_GO_OPENAPI=true`, since it lists every path; otherwise a 404. An OpenAPI 3.1 document of every endpoint, described by its action, generated from the loaded config. |
+| `GET /healthz` | none | Always served. 200 `{"ok": true, "daemon": {"enabled", "running", "pid", "restarts", "since"}, "socket": {"path": ".decree/daemon.sock", "connected", "ready", "since", "grace"}, "nats": {"connected", "since"}, "config": {"loaded_at", "error": null}}` (`nats` only with a `nats:` block). 503 with the same body when the daemon is enabled but not running, decree's socket is not connected and ready (its credit watch succeeded), or NATS is not connected, after the start-up grace period (`daemon.grace`, 10 s), or the last config reload failed. Exempt from rate limits. `decree-go -healthcheck` requests it, for container health checks with no curl. |
+| `GET /openapi.json` | none | Served only when `DECREE_GO_OPENAPI=true`, since it lists every path; otherwise a 404. An OpenAPI 3.1 document of every HTTP endpoint (NATS endpoints are not in it), described by its action, generated from the loaded config. |
 
 Neither path may be used by a configured endpoint.
+
+## NATS ingress
+
+Systems that already publish to NATS JetStream can trigger decree without an HTTP hop. An endpoint with a `nats:` source in place of `path` is a durable pull consumer (created if missing); each message is emitted through the daemon's socket, with the same credit gate as HTTP, so a message is fetched only when the machine's `queue` has room, and acked only once decree answers with an id ([SPEC.md §15](SPEC.md#15-nats-ingress)):
+
+```yaml
+nats:
+  url: nats://nats:4222
+  creds_env: DECREE_GO_NATS_CREDS   # the .creds file's contents, from the environment
+endpoints:
+  - nats:
+      stream: ORDERS                # must exist
+      consumer: decree-orders       # durable pull consumer, created if missing
+      subject: orders.*.created     # filter subject
+      dead_letter: orders.dead      # optional: where a message decree refuses goes
+    message:
+      machine: fulfil
+      params:
+        region: { from: subject_token, index: 1, pattern: '^[a-z]{2}-[a-z]+$' }
+
+  # A run waiting in a reply state, answered over NATS: the payload is
+  # {"to": "<wait id>", "event": "approve", "note": "…"}.
+  - nats: { stream: REPLIES, consumer: decree-replies, subject: decree.reply.deploy }
+    action: reply
+```
+
+- **Idempotent.** Each emit's `idempotency_key` is `nats:<stream>:<Nats-Msg-Id>`, or `nats:<stream>:<stream sequence>` without that header, so a redelivery after a lost ack is queued once. Publish with `Nats-Msg-Id` to get JetStream's own deduplication too.
+- **What happens to a message.** An id: acked. A full queue (`-32001`): held with `InProgress` until the credits rise, else nakked with a delay. Refused (`-32602`), or a subject token outside its `pattern`: published to `dead_letter` with its headers, if set, then termed, and logged with decree's message. decree unreachable (`-32603`, socket down, no answer): nakked with backoff, and nothing more is fetched until it is back.
+- **Subject tokens are input.** A param taken from a token must declare a `pattern`; `-check` rejects one without.
+- **NATS only.** A config with only NATS endpoints is valid and needs no bearer secret; decree-go then serves just `/healthz` on `listen`, which can stay on localhost for the container's health check.
+- **Reloads** start and stop consumers and apply changed params; a change to the `nats:` block needs a restart. On SIGTERM decree-go stops fetching, acks the emits that got an id, and exits; JetStream redelivers the rest.
+
+**The NATS account is the only guard.** A NATS endpoint takes no bearer secret: whoever may publish to an ingress or reply subject can queue work, or answer a run's question, which is often a person's approval. So each reply subject is concrete (a wildcard is a config error), and only the service that may answer it should publish there. In the NATS server's config, a user that may publish to one reply subject and nothing else:
+
+```text
+authorization {
+  users = [
+    {
+      user: deploy-approver
+      password: $DEPLOY_APPROVER_PASSWORD
+      permissions: {
+        publish: { allow: ["decree.reply.deploy"] }  # this one reply subject
+        subscribe: { allow: ["_INBOX.>"] }           # JetStream's publish acks
+      }
+    }
+  ]
+}
+```
 
 ## Environment
 
@@ -165,7 +215,7 @@ The config's directory is mounted, not the file, so editing `.decree/decree-go.y
 
 ### From source
 
-Needs Go 1.22 or newer to build, and `decree` 0.6.3 or newer on `PATH` (or at `decree:` in the config) to run: older versions, and a 0.6.3 pre-release, fail `-check` naming the version found and 0.6.3.
+Needs Go 1.26 or newer to build, and `decree` 0.6.3 or newer on `PATH` (or at `decree:` in the config) to run: older versions, and a 0.6.3 pre-release, fail `-check` naming the version found and 0.6.3.
 
 ```sh
 go install github.com/jtmckay/decree-go/cmd/decree-go@latest

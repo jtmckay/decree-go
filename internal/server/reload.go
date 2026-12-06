@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,12 @@ type Live struct {
 	// Daemon reports the supervised daemon for /healthz; set it before
 	// serving. While it is nil an enabled daemon counts as not running.
 	Daemon func() DaemonState
+	// NATS reports the NATS connection for /healthz, nil when the startup
+	// config has no nats: block.
+	NATS func() (connected bool, since time.Time)
+	// Ingress runs the NATS endpoints; a reload applies the new config to
+	// it. nil when the startup config has no nats: block.
+	Ingress Ingress
 
 	path string
 	cur  atomic.Pointer[Server]
@@ -54,6 +61,11 @@ type Live struct {
 	seen fileStamp
 	// started is when serving began: the start of daemon.grace.
 	started time.Time
+}
+
+// Ingress is what a reload hands the NATS endpoints of a valid config.
+type Ingress interface {
+	Apply(c *config.Config) error
 }
 
 // NewLive serves s, built from c, which was loaded from path.
@@ -159,6 +171,15 @@ func (l *Live) Reload() error {
 	next.EmitTimeout = old.EmitTimeout
 	next.Logger = old.Logger
 	next.health = old.health
+	if l.Ingress != nil {
+		// Before the swap: a config whose NATS endpoints cannot run is
+		// not taken, as one whose routes cannot be built.
+		if err := l.Ingress.Apply(serving); err != nil {
+			return l.fail(err)
+		}
+	} else if serving.HasNATSEndpoints() {
+		l.Logger.Warn("NATS endpoints need the nats: block at startup; they start on restart")
+	}
 	old.budgets.setLimits(serving.Limits)
 	l.cur.Store(next)
 
@@ -197,6 +218,7 @@ func (l *Live) warnRestartOnly(c *config.Config) {
 		{"project", c.ProjectDir != b.ProjectDir},
 		{"daemon.enabled", c.Daemon.Enabled != b.Daemon.Enabled},
 		{"daemon.interval", c.Daemon.Interval != b.Daemon.Interval},
+		{"nats", !reflect.DeepEqual(c.NATS, b.NATS)},
 	} {
 		if k.changed {
 			l.Logger.Warn("config key changed; it takes effect only on restart", "key", k.key)

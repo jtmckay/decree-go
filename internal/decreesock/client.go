@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -161,6 +162,14 @@ type Client struct {
 	credits     map[string]credit
 	inflight    map[string]int
 	maxInFlight int
+	// ready is whether the current connection's credit watch succeeded
+	// (or there is nothing to watch); retrying is the connection whose
+	// failed watch is being retried, 0 for none.
+	ready    bool
+	retrying uint64
+	// changed is closed, and replaced, whenever the counts, the credits
+	// in flight or the connection's state change.
+	changed chan struct{}
 }
 
 type response struct {
@@ -179,7 +188,32 @@ func New(path string) *Client {
 		credits:     map[string]credit{},
 		inflight:    map[string]int{},
 		maxInFlight: DefaultMaxInFlight,
+		changed:     make(chan struct{}),
 	}
+}
+
+// signal wakes every waiter on Changed. c.mu is held.
+func (c *Client) signal() {
+	close(c.changed)
+	c.changed = make(chan struct{})
+}
+
+// Changed is closed at the next change of the credit counts, the credits
+// in flight, or the connection's state: a sender waiting for credits
+// waits on it, then looks again.
+func (c *Client) Changed() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.changed
+}
+
+// Ready reports whether the client is connected and its credit watch
+// has succeeded on this connection, so the gate holds decree's counts.
+// With no machine to watch, connected is ready.
+func (c *Client) Ready() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.connected && c.ready
 }
 
 // SocketPath is the socket the client connects to.
@@ -221,6 +255,10 @@ func (c *Client) Watch(machines []string) {
 	changed := !slices.Equal(ms, c.watch)
 	c.watch = ms
 	gen, connected := c.gen, c.connected
+	if changed && len(ms) == 0 {
+		c.ready = true
+		c.signal()
+	}
 	c.mu.Unlock()
 	if changed && connected {
 		c.renewWatch(gen)
@@ -277,6 +315,8 @@ func (c *Client) serve(ctx context.Context, conn net.Conn) {
 	gen := c.gen
 	c.conn, c.connected, c.since = conn, true, time.Now()
 	c.credits = map[string]credit{}
+	c.ready = len(c.watch) == 0
+	c.signal()
 	c.mu.Unlock()
 	c.Logger.Info("connected to decree's socket", "socket", c.path)
 
@@ -295,6 +335,8 @@ func (c *Client) serve(ctx context.Context, conn net.Conn) {
 	c.mu.Lock()
 	c.conn, c.connected, c.since = nil, false, time.Now()
 	c.credits = map[string]credit{}
+	c.ready = false
+	c.signal()
 	pending := c.pending
 	c.pending = map[uint64]chan response{}
 	c.mu.Unlock()
@@ -398,18 +440,71 @@ func (c *Client) applyCredits(p creditsParams) {
 	for _, m := range p.Removed {
 		delete(c.credits, m)
 	}
+	c.signal()
 }
 
 // renewWatch sends credits.watch for the watched machines on connection
-// gen, and takes its result as their counts. When the daemon does not
-// know one of them, it watches every machine instead, so the others are
-// still counted.
+// gen, and takes its result as their counts. When it fails (a timeout, an
+// error), it is retried with backoff (100 ms, doubling to 5 s) while
+// connection gen stays up; until it succeeds the client is not Ready and
+// the gate refuses every emit.
 func (c *Client) renewWatch(gen uint64) {
+	if c.tryWatch(gen) {
+		return
+	}
+	c.mu.Lock()
+	if c.retrying == gen || c.gen != gen || !c.connected {
+		c.mu.Unlock()
+		return
+	}
+	c.retrying = gen
+	c.mu.Unlock()
+	go c.retryWatch(gen)
+}
+
+// retryWatch retries the watch of connection gen until it succeeds or
+// the connection ends.
+func (c *Client) retryWatch(gen uint64) {
+	defer func() {
+		c.mu.Lock()
+		if c.retrying == gen {
+			c.retrying = 0
+		}
+		c.mu.Unlock()
+	}()
+	backoff := minBackoff
+	for {
+		time.Sleep(backoff)
+		c.mu.Lock()
+		live := c.connected && c.gen == gen
+		c.mu.Unlock()
+		if !live {
+			return
+		}
+		c.Logger.Info("retrying credits.watch", "socket", c.path)
+		if c.tryWatch(gen) {
+			return
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+// tryWatch sends credits.watch once on connection gen, and reports
+// whether it succeeded. When the daemon does not know one of the
+// machines, it watches every machine instead, so the others are still
+// counted.
+func (c *Client) tryWatch(gen uint64) bool {
 	c.mu.Lock()
 	machines := c.watch
 	c.mu.Unlock()
 	if len(machines) == 0 {
-		return
+		c.mu.Lock()
+		if c.gen == gen && c.connected {
+			c.ready = true
+			c.signal()
+		}
+		c.mu.Unlock()
+		return true
 	}
 	var res creditsParams
 	err := c.call(context.Background(), gen, "credits.watch", map[string]any{"machines": machines}, &res)
@@ -417,17 +512,21 @@ func (c *Client) renewWatch(gen uint64) {
 		c.Logger.Warn("decree does not know a machine an endpoint names; watching every machine", "error", err.Error())
 		err = c.call(context.Background(), gen, "credits.watch", map[string]any{}, &res)
 	}
-	if err != nil {
-		c.Logger.Error("credits.watch failed", "socket", c.path, "error", err.Error())
-		return
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.gen != gen {
-		return
+	if c.gen != gen || !c.connected {
+		return true // the connection is gone; the next one watches anew
+	}
+	if err != nil {
+		c.Logger.Error("credits.watch failed; every emit is refused until it succeeds", "socket", c.path, "error", err.Error())
+		c.ready = false
+		c.signal()
+		return false
 	}
 	c.credits = map[string]credit{}
+	c.ready = true
 	c.applyCredits(res)
+	return true
 }
 
 type request struct {
@@ -512,8 +611,9 @@ const (
 	full
 )
 
-// take takes one credit of machine for an emit, without waiting. settle
-// must be called once with how the emit ended.
+// take takes up to want credits of machine for emits, without waiting,
+// and returns how many it took: at least 1, or an error. Each must be
+// settled once with how its emit ended.
 //
 // A machine's credits left are decree's latest count less its emits in
 // flight; each notification replaces the count. A queued message is
@@ -522,64 +622,120 @@ const (
 // and that notification the gate may let one more emit through, which
 // decree's -32001 refuses. The gate errs high for that moment, never low:
 // it never refuses an emit decree has room for.
-func (c *Client) take(machine string) (settle func(outcome), err error) {
+func (c *Client) take(machine string, want int) (got int, gen uint64, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.connected {
-		return nil, ErrNotConnected
+		return 0, 0, ErrNotConnected
 	}
 	cr, ok := c.credits[machine]
-	switch {
-	case !ok:
-		return nil, ErrNoCredits
-	case cr.bounded && cr.n-int64(c.inflight[machine]) <= 0:
-		return nil, ErrNoCredits
-	case !cr.bounded && c.inflight[machine] >= c.maxInFlight:
-		return nil, ErrNoCredits
+	if !ok {
+		return 0, 0, ErrNoCredits
 	}
-	c.inflight[machine]++
-	gen := c.gen
-	return func(o outcome) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.inflight[machine]--; c.inflight[machine] <= 0 {
-			delete(c.inflight, machine)
-		}
-		cur, ok := c.credits[machine]
-		if gen != c.gen || !ok || !cur.bounded {
-			// A new connection's watch counted afresh.
-			return
-		}
-		if o == full {
-			// decree said so: 0 until a notification raises it.
-			cur.n = 0
-			c.credits[machine] = cur
-		}
-	}, nil
+	var left int64
+	if cr.bounded {
+		left = cr.n - int64(c.inflight[machine])
+	} else {
+		left = int64(c.maxInFlight - c.inflight[machine])
+	}
+	if left <= 0 || want < 1 {
+		return 0, 0, ErrNoCredits
+	}
+	got = int(min(int64(want), left))
+	c.inflight[machine] += got
+	return got, c.gen, nil
+}
+
+// settle ends one emit that took a credit of machine on connection gen.
+func (c *Client) settle(machine string, gen uint64, o outcome) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer c.signal()
+	if c.inflight[machine]--; c.inflight[machine] <= 0 {
+		delete(c.inflight, machine)
+	}
+	cur, ok := c.credits[machine]
+	if gen != c.gen || !ok || !cur.bounded {
+		// A new connection's watch counted afresh.
+		return
+	}
+	if o == full {
+		// decree said so: 0 until a notification raises it.
+		cur.n = 0
+		c.credits[machine] = cur
+	}
+}
+
+// Credit is one credit of a machine's gate, taken for one emit. Use it
+// once: Emit, or Return when no emit will be sent.
+type Credit struct {
+	c       *Client
+	machine string
+	gen     uint64
+	used    atomic.Bool
+}
+
+// TakeCredits takes up to n credits of machine at once, without waiting:
+// ErrNotConnected or ErrNoCredits when it can take none. A sender that
+// fetches its messages from a source (a JetStream pull consumer) takes
+// them first, and fetches at most that many, so every front door draws
+// from one count.
+func (c *Client) TakeCredits(machine string, n int) ([]*Credit, error) {
+	got, gen, err := c.take(machine, n)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*Credit, got)
+	for i := range out {
+		out[i] = &Credit{c: c, machine: machine, gen: gen}
+	}
+	return out, nil
+}
+
+// Return gives back a credit no emit used. It does nothing once the
+// credit was used.
+func (cr *Credit) Return() {
+	if cr.used.CompareAndSwap(false, true) {
+		cr.c.settle(cr.machine, cr.gen, notQueued)
+	}
+}
+
+// Emit sends p, which must name the credit's machine, on the credit:
+// decree's answer, an *RPCError, or ErrTimeout or ErrNotConnected when
+// none came. A credit emits once; a second Emit is an error.
+func (cr *Credit) Emit(ctx context.Context, p EmitParams) (EmitResult, error) {
+	if !cr.used.CompareAndSwap(false, true) {
+		return EmitResult{}, errors.New("decree socket: a credit emits once")
+	}
+	if p.Machine != cr.machine {
+		cr.c.settle(cr.machine, cr.gen, notQueued)
+		return EmitResult{}, fmt.Errorf("decree socket: a credit of %s cannot emit for %s", cr.machine, p.Machine)
+	}
+	var res EmitResult
+	err := cr.c.call(ctx, 0, "emit", p, &res)
+	switch {
+	case err == nil && res.ID == "":
+		err = errors.New("decree socket: emit answered no id")
+		cr.c.settle(cr.machine, cr.gen, notQueued)
+	case err == nil && !res.Duplicate:
+		cr.c.settle(cr.machine, cr.gen, queued)
+	case IsCode(err, CodeQueueFull):
+		cr.c.settle(cr.machine, cr.gen, full)
+	default:
+		cr.c.settle(cr.machine, cr.gen, notQueued)
+	}
+	return res, err
 }
 
 // Emit queues a message through the credit gate: ErrNotConnected or
 // ErrNoCredits when the gate refuses it, without waiting; else decree's
 // answer, an *RPCError, or ErrTimeout or ErrNotConnected when none came.
 func (c *Client) Emit(ctx context.Context, p EmitParams) (EmitResult, error) {
-	settle, err := c.take(p.Machine)
+	credits, err := c.TakeCredits(p.Machine, 1)
 	if err != nil {
 		return EmitResult{}, err
 	}
-	var res EmitResult
-	err = c.call(ctx, 0, "emit", p, &res)
-	switch {
-	case err == nil && res.ID == "":
-		err = errors.New("decree socket: emit answered no id")
-		settle(notQueued)
-	case err == nil && !res.Duplicate:
-		settle(queued)
-	case IsCode(err, CodeQueueFull):
-		settle(full)
-	default:
-		settle(notQueued)
-	}
-	return res, err
+	return credits[0].Emit(ctx, p)
 }
 
 // Reply queues a reply to a waiting run. A reply is not counted against a

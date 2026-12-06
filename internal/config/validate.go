@@ -25,6 +25,7 @@ const (
 	RuleSecrets      = "secrets"      // step 6
 	RuleDecree       = "decree"       // step 7
 	RuleConfig       = "config"       // values outside the seven steps: endpoints, body, limits, project
+	RuleNATS         = "nats"         // the nats: block and NATS endpoints (SPEC.md §15)
 )
 
 // MinSecretLen is the shortest accepted secret (SPEC.md §10).
@@ -91,8 +92,14 @@ func PathParams(path string) []string {
 func Validate(c *Config, opts Options) Errors {
 	v := &validator{c: c, machines: map[string]*machineData{}}
 	v.config()
+	v.natsConfig()
 	v.paths()
+	seenSources := map[string]bool{}
 	for _, e := range c.Endpoints {
+		if e.NATS != nil {
+			v.natsEndpoint(e, seenSources)
+			continue
+		}
 		v.endpoint(e)
 	}
 	v.secrets()
@@ -153,8 +160,8 @@ func (v *validator) config() {
 		v.add("", RuleConfig, "limits.max_in_flight: must be positive")
 	}
 	for _, e := range c.Endpoints {
-		if e.Action == ActionRead {
-			continue // a read endpoint takes no body: readEndpoint reports one
+		if e.Action == ActionRead || e.NATS != nil {
+			continue // neither takes a body: readEndpoint or natsEndpoint reports one
 		}
 		switch e.Body {
 		case BodyRequired, BodyOptional, BodyNone:
@@ -173,6 +180,9 @@ func (v *validator) paths() {
 	mux := http.NewServeMux()
 	seen := map[string]bool{}
 	for _, e := range v.c.Endpoints {
+		if e.NATS != nil {
+			continue // natsEndpoint checks it: it has no path
+		}
 		p := e.Path
 		if !v.pathShape(p) {
 			continue
@@ -613,12 +623,29 @@ func (v *validator) secrets() {
 		users[env] = append(users[env], who)
 	}
 	for _, e := range v.c.Endpoints {
+		if e.NATS != nil {
+			continue // NATS endpoints take no bearer secret
+		}
 		env := e.EffectiveSecretEnv(v.c)
 		if env == "" {
 			v.add(e.Path, RuleSecrets, "no secret_env, and the top-level secret_env is empty")
 			continue
 		}
 		use(env, e.Path)
+	}
+	if n := v.c.NATS; n != nil {
+		for _, f := range []struct{ key, env string }{{"nats.creds_env", n.CredsEnv}, {"nats.nkey_env", n.NkeyEnv}} {
+			if f.env == "" {
+				continue
+			}
+			val, set := os.LookupEnv(f.env)
+			switch {
+			case !set:
+				v.add("", RuleSecrets, "%s: %s is not set", f.key, f.env)
+			case strings.TrimSpace(val) == "":
+				v.add("", RuleSecrets, "%s: %s is blank", f.key, f.env)
+			}
+		}
 	}
 	for _, env := range order {
 		val, set := os.LookupEnv(env)

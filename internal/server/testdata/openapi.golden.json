@@ -281,7 +281,7 @@
                 }
               }
             },
-            "description": "The daemon runs, or is disabled; decree's socket is connected, or the start-up grace period lasts; and the config loaded."
+            "description": "The daemon runs, or is disabled; decree's socket is connected and ready, and NATS connected when configured, or the start-up grace period lasts; and the config loaded."
           },
           "503": {
             "content": {
@@ -291,7 +291,7 @@
                 }
               }
             },
-            "description": "The daemon is enabled but not running, decree's socket is not connected after the start-up grace period, or the last config reload failed."
+            "description": "The daemon is enabled but not running, decree's socket is not connected and ready, or NATS not connected, after the start-up grace period, or the last config reload failed."
           }
         },
         "security": [],
@@ -936,6 +936,27 @@
             ],
             "type": "object"
           },
+          "nats": {
+            "description": "The NATS connection; present only when the config has a nats: block.",
+            "properties": {
+              "connected": {
+                "type": "boolean"
+              },
+              "since": {
+                "description": "When it connected or was lost; null before it first connected.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "connected",
+              "since"
+            ],
+            "type": "object"
+          },
           "ok": {
             "type": "boolean"
           },
@@ -952,6 +973,10 @@
                 "description": "decree's socket, relative to the project: .decree/daemon.sock.",
                 "type": "string"
               },
+              "ready": {
+                "description": "Connected, and its credits.watch succeeded, so the credit gate holds decree's counts.",
+                "type": "boolean"
+              },
               "since": {
                 "description": "When it connected or was lost; null before it first connected.",
                 "format": "date-time",
@@ -964,6 +989,7 @@
             "required": [
               "path",
               "connected",
+              "ready",
               "since",
               "grace"
             ],

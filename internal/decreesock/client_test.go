@@ -232,3 +232,87 @@ func TestNotificationRemovesAMachine(t *testing.T) {
 		t.Errorf("emit to a removed machine: %v, want ErrNoCredits", err)
 	}
 }
+
+// TestFailedWatchIsRetried: a credits.watch answered -32603 on a live
+// connection is sent again, with backoff, without reconnecting. Until it
+// succeeds the client is not Ready and the gate refuses every emit.
+func TestFailedWatchIsRetried(t *testing.T) {
+	sock := decreetest.ServeSocket(t, t.TempDir(), "m")
+	sock.FailNext("credits.watch", &decreetest.RPCError{Code: CodeInternal, Message: "Internal error"}, 2)
+	c := New(sock.Path)
+	c.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	c.Watch([]string{"m"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); c.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+
+	waitFor(t, "the first watch", func() bool { return len(sock.Requests("credits.watch")) >= 1 })
+	waitFor(t, "a connection", func() bool { connected, _ := c.State(); return connected })
+	_, connectedAt := c.State()
+	if c.Ready() {
+		t.Error("ready after a failed watch")
+	}
+	if _, err := emit(c, "m"); !errors.Is(err, ErrNoCredits) {
+		t.Errorf("emit before the watch succeeded: %v, want ErrNoCredits", err)
+	}
+	waitFor(t, "ready", c.Ready)
+	if got := len(sock.Requests("credits.watch")); got != 3 {
+		t.Errorf("credits.watch sent %d times, want 3", got)
+	}
+	if _, err := emit(c, "m"); err != nil {
+		t.Errorf("emit after the watch succeeded: %v", err)
+	}
+	if connected, since := c.State(); !connected || !since.Equal(connectedAt) {
+		t.Error("the client reconnected")
+	}
+}
+
+// TestTakeCredits: credits taken at once are bounded by the count, each
+// emits once, and an unused one returns.
+func TestTakeCredits(t *testing.T) {
+	sock := decreetest.ServeSocket(t, t.TempDir(), "m")
+	sock.SetQueue("m", 3)
+	c := start(t, sock, "m")
+
+	credits, err := c.TakeCredits("m", 5)
+	if err != nil || len(credits) != 3 {
+		t.Fatalf("TakeCredits(5) = %d, %v; want 3", len(credits), err)
+	}
+	if _, err := c.TakeCredits("m", 1); !errors.Is(err, ErrNoCredits) {
+		t.Fatalf("a fourth credit: %v, want ErrNoCredits", err)
+	}
+	if _, err := emit(c, "m"); !errors.Is(err, ErrNoCredits) {
+		t.Fatalf("an emit with every credit taken: %v, want ErrNoCredits", err)
+	}
+	if _, err := credits[0].Emit(context.Background(), EmitParams{Machine: "m", Body: "x\n"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := credits[0].Emit(context.Background(), EmitParams{Machine: "m", Body: "x\n"}); err == nil {
+		t.Error("a credit emitted twice")
+	}
+	if _, err := credits[1].Emit(context.Background(), EmitParams{Machine: "other", Body: "x\n"}); err == nil {
+		t.Error("a credit of m emitted for another machine")
+	}
+	credits[2].Return()
+	credits[2].Return()
+	// One queued; two returned: 2 left once decree's notification counts it.
+	waitFor(t, "2 credits", func() bool { n, _, _ := c.Available("m"); return n == 2 })
+	if got := len(sock.Requests("emit")); got != 1 {
+		t.Errorf("decree got %d emits, want 1", got)
+	}
+}
+
+// TestChangedSignals: a credits notification closes Changed.
+func TestChangedSignals(t *testing.T) {
+	sock := decreetest.ServeSocket(t, t.TempDir(), "m")
+	sock.SetQueue("m", 1)
+	c := start(t, sock, "m")
+	ch := c.Changed()
+	sock.SetQueue("m", 4)
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Changed not closed by a notification")
+	}
+}

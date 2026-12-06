@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/tracectx"
 )
 
 // requestRecord is what the handlers add to a request's log record.
@@ -72,7 +73,7 @@ func (s *Server) logRequest(r *http.Request, rec *requestRecord, status int, d t
 
 // traceID is the trace-id field of a valid traceparent.
 func traceID(traceparent string) string {
-	return traceparentRE.FindStringSubmatch(traceparent)[2]
+	return tracectx.TraceID(traceparent)
 }
 
 // LogRoutes writes one startup record per route: its method, its pattern,

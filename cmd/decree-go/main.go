@@ -20,6 +20,7 @@ import (
 	"github.com/jtmckay/decree-go/internal/config"
 	"github.com/jtmckay/decree-go/internal/daemon"
 	"github.com/jtmckay/decree-go/internal/decreesock"
+	"github.com/jtmckay/decree-go/internal/natsingress"
 	"github.com/jtmckay/decree-go/internal/server"
 )
 
@@ -180,6 +181,37 @@ func runServe(path string, stderr io.Writer) int {
 	live := server.NewLive(path, c, srv)
 	srv.LogRoutes()
 
+	// NATS endpoints fetch through one connection, opened when the
+	// startup config has a nats: block (SPEC.md §15). Reloads apply to it.
+	var ingress *natsingress.Ingress
+	if c.NATS != nil {
+		ingress, err = natsingress.New(c, sock, slog.Default())
+		if err != nil {
+			fmt.Fprintf(stderr, "decree-go: %v\n", err)
+			return 1
+		}
+		if err := ingress.Apply(c); err != nil {
+			fmt.Fprintf(stderr, "decree-go: %v\n", err)
+			ingress.Stop(context.Background())
+			return 1
+		}
+		live.NATS = ingress.State
+		live.Ingress = ingress
+	}
+	// On SIGTERM the ingress stops fetching and finishes the emits already
+	// sent, while HTTP finishes its requests, both before the daemon stops.
+	ingressDone := make(chan struct{})
+	go func() {
+		defer close(ingressDone)
+		if ingress == nil {
+			return
+		}
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), server.ShutdownTimeout)
+		defer cancel()
+		ingress.Stop(sctx)
+	}()
+
 	// The daemon starts after validation and before listening.
 	var sup *daemon.Supervisor
 	if c.Daemon.Enabled {
@@ -196,6 +228,8 @@ func runServe(path string, stderr io.Writer) int {
 		slog.Info("daemon disabled")
 	}
 	code := listenAndServe(ctx, c, live, stderr)
+	stop() // ends the ingress too when listening failed
+	<-ingressDone
 	if sup != nil {
 		sup.Stop()
 	}

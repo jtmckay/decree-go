@@ -33,6 +33,9 @@ func openAPI(c *config.Config) ([]byte, error) {
 	}
 
 	for _, e := range c.Endpoints {
+		if e.NATS != nil {
+			continue // not HTTP: a NATS endpoint has no path
+		}
 		var params []any
 		for _, name := range config.PathParams(e.Path) {
 			params = append(params, pathParameter(name, e.ParamPattern(name), MaxParamBytes))
@@ -62,8 +65,8 @@ func openAPI(c *config.Config) ([]byte, error) {
 		"summary":  "The daemon's and the config's health",
 		"security": []any{},
 		"responses": obj{
-			"200": jsonResponse("The daemon runs, or is disabled; decree's socket is connected, or the start-up grace period lasts; and the config loaded.", ref("Health")),
-			"503": jsonResponse("The daemon is enabled but not running, decree's socket is not connected after the start-up grace period, or the last config reload failed.", ref("Health")),
+			"200": jsonResponse("The daemon runs, or is disabled; decree's socket is connected and ready, and NATS connected when configured, or the start-up grace period lasts; and the config loaded.", ref("Health")),
+			"503": jsonResponse("The daemon is enabled but not running, decree's socket is not connected and ready, or NATS not connected, after the start-up grace period, or the last config reload failed.", ref("Health")),
 		},
 	})
 	add(config.OpenAPIPath, "get", obj{
@@ -378,12 +381,22 @@ var schemas = obj{
 			},
 			"socket": obj{
 				"type":     "object",
-				"required": []any{"path", "connected", "since", "grace"},
+				"required": []any{"path", "connected", "ready", "since", "grace"},
 				"properties": obj{
 					"path":      obj{"type": "string", "description": "decree's socket, relative to the project: .decree/daemon.sock."},
 					"connected": obj{"type": "boolean"},
 					"since":     obj{"type": []any{"string", "null"}, "format": "date-time", "description": "When it connected or was lost; null before it first connected."},
+					"ready":     obj{"type": "boolean", "description": "Connected, and its credits.watch succeeded, so the credit gate holds decree's counts."},
 					"grace":     obj{"type": "boolean", "description": "Whether the start-up grace period (daemon.grace) lasts, during which not being connected is healthy."},
+				},
+			},
+			"nats": obj{
+				"type":        "object",
+				"description": "The NATS connection; present only when the config has a nats: block.",
+				"required":    []any{"connected", "since"},
+				"properties": obj{
+					"connected": obj{"type": "boolean"},
+					"since":     obj{"type": []any{"string", "null"}, "format": "date-time", "description": "When it connected or was lost; null before it first connected."},
 				},
 			},
 			"config": obj{

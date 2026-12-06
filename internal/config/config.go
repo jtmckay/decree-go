@@ -74,13 +74,69 @@ type Config struct {
 	// ProjectDir is Project resolved against Dir.
 	ProjectDir string `yaml:"-"`
 
-	Project   string     `yaml:"project"`
-	Listen    string     `yaml:"listen"`
-	SecretEnv string     `yaml:"secret_env"`
-	Decree    string     `yaml:"decree"`
-	Daemon    Daemon     `yaml:"daemon"`
-	Limits    Limits     `yaml:"limits"`
+	Project   string `yaml:"project"`
+	Listen    string `yaml:"listen"`
+	SecretEnv string `yaml:"secret_env"`
+	Decree    string `yaml:"decree"`
+	Daemon    Daemon `yaml:"daemon"`
+	Limits    Limits `yaml:"limits"`
+	// NATS is the connection of the NATS endpoints; nil when the key is
+	// absent.
+	NATS      *NATS      `yaml:"nats"`
 	Endpoints []Endpoint `yaml:"endpoints"`
+}
+
+// NATS is the one connection to a NATS server that every NATS endpoint
+// fetches through (SPEC.md §15). It takes effect only on restart.
+type NATS struct {
+	// URL is the server, or a comma-separated list of them.
+	URL string `yaml:"url"`
+	// CredsEnv names the environment variable holding a user credentials
+	// file's contents (a JWT and its nkey seed).
+	CredsEnv string `yaml:"creds_env"`
+	// NkeyEnv names the environment variable holding a user nkey seed.
+	NkeyEnv string `yaml:"nkey_env"`
+	// TLSCA is a PEM file of the CAs that sign the server's certificate,
+	// relative to the config file.
+	TLSCA string `yaml:"tls_ca"`
+	// Name is the connection's name, as the server shows it.
+	Name string `yaml:"name"`
+}
+
+// NATSSource is where a NATS endpoint takes its messages: a durable pull
+// consumer of a JetStream stream.
+type NATSSource struct {
+	Stream string `yaml:"stream"`
+	// Consumer is the durable pull consumer, created when missing.
+	Consumer string `yaml:"consumer"`
+	// Subject is the consumer's filter subject. A reply endpoint's has no
+	// wildcard.
+	Subject string `yaml:"subject"`
+	// DeadLetter is the subject a message decree refuses (-32602) is
+	// published to before it is termed; "" for none.
+	DeadLetter string `yaml:"dead_letter"`
+}
+
+// HasNATSEndpoints reports whether any endpoint takes a NATS source.
+func (c *Config) HasNATSEndpoints() bool {
+	for _, e := range c.Endpoints {
+		if e.NATS != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// EmitMachines are the machines the emit endpoints name, HTTP and NATS:
+// the ones whose credits decree-go keeps.
+func (c *Config) EmitMachines() []string {
+	var out []string
+	for _, e := range c.Endpoints {
+		if e.Action == ActionEmit && e.Message != nil && e.Message.Machine != "" {
+			out = append(out, e.Message.Machine)
+		}
+	}
+	return out
 }
 
 // Daemon configures the supervised `decree daemon`.
@@ -111,7 +167,11 @@ const (
 
 // Endpoint is one configured endpoint.
 type Endpoint struct {
+	// Path is an HTTP endpoint's path; "" for a NATS endpoint.
 	Path string `yaml:"path"`
+	// NATS is a NATS endpoint's source, in place of Path; nil for an
+	// HTTP endpoint.
+	NATS *NATSSource `yaml:"nats"`
 	// Action is ActionEmit, ActionReply or ActionRead.
 	Action    string            `yaml:"action"`
 	SecretEnv string            `yaml:"secret_env"`
@@ -123,6 +183,15 @@ type Endpoint struct {
 	Reply *Reply `yaml:"reply"`
 	// Read is what a read endpoint serves; nil when the key is absent.
 	Read *Read `yaml:"read"`
+}
+
+// Name names the endpoint in errors and logs: its path, or
+// nats:<stream>/<consumer> for a NATS endpoint, never its subject.
+func (e Endpoint) Name() string {
+	if e.NATS != nil {
+		return "nats:" + e.NATS.Stream + "/" + e.NATS.Consumer
+	}
+	return e.Path
 }
 
 // ParamPattern is the pattern of the path parameter name, unanchored: the
@@ -179,8 +248,72 @@ func StateDir(projectDir, machine string) string {
 // Param is one `params` entry, kept in the order of the config.
 type Param struct {
 	Key string
-	// Value is the YAML value; validation checks it is a scalar.
+	// Value is the YAML value; validation checks it is a scalar, or, for
+	// a NATS endpoint, a ParamSource mapping.
 	Value *yaml.Node
+}
+
+// Source is where a NATS endpoint's param takes its value, when the value
+// is a mapping such as { from: subject_token, index: 1, pattern: '[a-z]+' }:
+// nil for a scalar, or an error naming what is wrong with the mapping.
+func (p Param) Source() (*ParamSource, error) {
+	if p.Value == nil || p.Value.Kind != yaml.MappingNode {
+		return nil, nil
+	}
+	return parseParamSource(p.Value)
+}
+
+// FromSubjectToken is the one ParamSource.From: a token of the message's
+// subject.
+const FromSubjectToken = "subject_token"
+
+// ParamSource is a param taken from each NATS message rather than the
+// config.
+type ParamSource struct {
+	From string
+	// Index is the subject token's position, from 0.
+	Index int
+	// Pattern is the regular expression the token must fully match
+	// (anchored automatically); required.
+	Pattern string
+	// Line is where the mapping is in the config.
+	Line int
+}
+
+// parseParamSource reads a param's mapping value. Unknown keys are an
+// error.
+func parseParamSource(n *yaml.Node) (*ParamSource, error) {
+	src := &ParamSource{Index: -1, Line: n.Line}
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], n.Content[i+1]
+		if seen[k.Value] {
+			return nil, fmt.Errorf("line %d: duplicate key %q", k.Line, k.Value)
+		}
+		seen[k.Value] = true
+		switch k.Value {
+		case "from":
+			if v.Kind != yaml.ScalarNode {
+				return nil, fmt.Errorf("line %d: from must be a string", v.Line)
+			}
+			src.From = v.Value
+		case "index":
+			if v.Kind != yaml.ScalarNode || v.Tag != "!!int" {
+				return nil, fmt.Errorf("line %d: index must be an integer", v.Line)
+			}
+			if err := v.Decode(&src.Index); err != nil {
+				return nil, fmt.Errorf("line %d: index: %w", v.Line, err)
+			}
+		case "pattern":
+			if v.Kind != yaml.ScalarNode {
+				return nil, fmt.Errorf("line %d: pattern must be a string", v.Line)
+			}
+			src.Pattern = v.Value
+		default:
+			return nil, fmt.Errorf("line %d: field %s not found in a param source (from, index, pattern)", k.Line, k.Value)
+		}
+	}
+	return src, nil
 }
 
 // Params are the `params` of a message, in config order.
@@ -326,8 +459,9 @@ func Parse(data []byte) (*Config, error) {
 		if e.Action == "" {
 			e.Action = DefaultAction
 		}
-		// A read endpoint takes no body: validation reports one set.
-		if e.Body == "" && e.Action != ActionRead {
+		// A read endpoint takes no body, nor a NATS endpoint, whose
+		// message data is the body: validation reports one set.
+		if e.Body == "" && e.Action != ActionRead && e.NATS == nil {
 			e.Body = DefaultBody
 			if e.Action == ActionReply {
 				e.Body = DefaultReplyBody
