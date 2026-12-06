@@ -59,6 +59,8 @@ Prior art:
   - Validation rejects a reply subject with a wildcard, so each machine's replies have their own subject and their own publish permission.
   - A reply is acked once decree answers `{ id }`.
   - Replies take no idempotency key. On `-32602`, a redelivered message (`NumDelivered > 1`) is `Term`ed and logged at info, because the first delivery most likely landed; a first delivery is logged as an error and goes to `dead_letter` when one is set.
+- **The credit gate recovers.** Today, when `credits.watch` fails on a live connection (a timeout, an error), it is logged and never sent again, so every emit is refused until the connection drops. Instead, it is retried with backoff (100 ms, doubling to 5 s) while the connection stays up. Until it succeeds, `/healthz` reports the socket as connected but not ready (unhealthy after `daemon.grace`), for HTTP and NATS alike.
+- **Callers send `Idempotency-Key`.** A `503` after a timeout or a dropped connection does not mean nothing was queued. The README's HTTP section says so, and tells callers to send `Idempotency-Key` on every `emit` they might retry.
 - **NATS only.** A config with NATS endpoints and no HTTP endpoints is valid. decree-go then serves only `/healthz` (and `/openapi.json` when on) on `listen`, which can stay on localhost for the container's health check.
 - **Reload.** A config reload starts consumers for added NATS endpoints, stops those for removed ones, and applies changed params and patterns. A change to the `nats:` connection block applies only on restart, with a warning, as for `listen`.
 - **Shutdown.** On SIGTERM, decree-go stops fetching, waits for the emits already sent (up to the 10 s socket timeout), and acks those that got an id. It then exits, and JetStream redelivers anything left unacked.
@@ -101,6 +103,10 @@ Prior art:
 - **Given** a message whose ack is lost, so it is redelivered
   **When** it is processed again
   **Then** the stub receives the same `idempotency_key` twice, and the redelivery is acked
+
+- **Given** a connected stub daemon that answers the first `credits.watch` with `-32603`, then answers normally
+  **When** decree-go connects, and an `emit` arrives after the second watch
+  **Then** decree-go sends `credits.watch` again without reconnecting, `/healthz` is unhealthy (past the grace) until it succeeds, and the emit is accepted
 
 - **Given** decree-go with 3 emits in flight
   **When** it receives SIGTERM

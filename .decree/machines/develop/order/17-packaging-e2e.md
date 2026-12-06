@@ -23,6 +23,7 @@ Prior art: order 06's packaging and end-to-end test.
   - with the machine's `queue` full, ingress fetches nothing more, and it resumes when the queue drains;
   - **NATS only**, with no HTTP endpoint configured: a message published to the ingress subject starts a run that waits in a `reply` state; its `waiting` event, with `wait_id` and `options`, arrives on the egress subject; a reply published to the reply subject with that `wait_id` resumes it; its `run_finished` event arrives on the egress subject; and a request to the NATS `status` subject returns the run as finished;
   - an HTTP `emit`, and an MCP tool call, each start a run.
+- **One container, if you want it.** The image keeps the daemon off, because the daemon runs the project's scripts with their own tools and the project read-write. The README shows the alternative: an image built `FROM ghcr.io/jtmckay/decree-go` that adds the project's tools, with `DECREE_GO_DAEMON=true` and the project mounted read-write. It also states the cost: the network-facing process then has write access to the project.
 - **Docs.** The README's quick start uses the Compose example, and a second section shows a NATS-only deployment: the config, the subjects, and how a service follows a run and answers its wait. The README and SPEC.md state the decree requirement (≥ 0.6.3). CI's comment on the skipped end-to-end test still holds.
 
 ## Constraints
