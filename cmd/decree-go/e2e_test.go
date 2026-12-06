@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 // echoParamsMachine records the run's data, so the test sees the params
-// decree-go-rest queued, as decree typed them.
+// decree-go queued, as decree typed them.
 const echoParamsMachine = `# yaml-language-server: $schema=../../schema/v1/machine.schema.json
 name: echo_params
 description: Record the run's DECREE_DATA_* variables and its message.
@@ -93,7 +93,7 @@ endpoints:
     message: { machine: approval }
   - path: /approve/{wait_id}
     action: reply
-    secret_env: DECREE_GO_REST_APPROVE_SECRET
+    secret_env: DECREE_GO_APPROVE_SECRET
     patterns: { wait_id: '[A-Za-z0-9._-]{1,128}' }
     body: optional
     reply:
@@ -129,7 +129,7 @@ func TestEndToEnd(t *testing.T) {
 	secret := strings.Repeat("e", 64)
 	approveSecret := strings.Repeat("f", 64)
 	t.Setenv(config.DefaultSecretEnv, secret)
-	t.Setenv("DECREE_GO_REST_APPROVE_SECRET", approveSecret)
+	t.Setenv("DECREE_GO_APPROVE_SECRET", approveSecret)
 	t.Setenv(config.OpenAPIEnv, "")
 
 	proj := t.TempDir()
@@ -152,7 +152,7 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	path := filepath.Join(proj, "decree-go-rest.yml")
+	path := filepath.Join(proj, "decree-go.yml")
 	write(t, path, e2eConfig)
 
 	in := serve(t, path)
@@ -217,7 +217,7 @@ func TestEndToEnd(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("run %s did not ask within %v; decree-go-rest stderr:\n%s", started.ID, E2ETimeout, in.stderr)
+			t.Fatalf("run %s did not ask within %v; decree-go stderr:\n%s", started.ID, E2ETimeout, in.stderr)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -274,13 +274,13 @@ func TestEndToEnd(t *testing.T) {
 		t.Errorf("approve a finished run: %d %s, want 409 saying it is not waiting", resp.StatusCode, body)
 	}
 
-	// Shut down: decree-go-rest exits 0, and so has the daemon.
+	// Shut down: decree-go exits 0, and so has the daemon.
 	stopped = true
 	if code := in.terminate(t, 30*time.Second); code != 0 {
-		t.Fatalf("decree-go-rest exited %d; stderr:\n%s", code, in.stderr)
+		t.Fatalf("decree-go exited %d; stderr:\n%s", code, in.stderr)
 	}
 	if alive(pid) {
-		t.Errorf("daemon %d still running after decree-go-rest exited", pid)
+		t.Errorf("daemon %d still running after decree-go exited", pid)
 	}
 	if _, err := os.Stat(filepath.Join(proj, ".decree", "inbox", queued.ID+".md")); !os.IsNotExist(err) {
 		t.Errorf("message %s still in the inbox: %v", queued.ID, err)
@@ -324,7 +324,7 @@ func waitFinished(t *testing.T, decree, proj, id string, in *instance) runState 
 			return *last
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("run %s not finished within %v (last: %+v); decree-go-rest stderr:\n%s", id, E2ETimeout, last, in.stderr)
+			t.Fatalf("run %s not finished within %v (last: %+v); decree-go stderr:\n%s", id, E2ETimeout, last, in.stderr)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

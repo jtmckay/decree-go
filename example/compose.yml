@@ -1,11 +1,11 @@
-# decree-go-rest in front of the decree project in this directory, and the
+# decree-go in front of the decree project in this directory, and the
 # `decree daemon` that processes what it queues. Copy this file and daemon/
-# to your project, and .decree/decree-go-rest.yml into its .decree/, then:
+# to your project, and .decree/decree-go.yml into its .decree/, then:
 #
 #   printf '%s=%s\n' \
-#     DECREE_GO_REST_SECRET "$(openssl rand -hex 32)" \
-#     DECREE_GO_REST_APPROVE_SECRET "$(openssl rand -hex 32)" \
-#     DECREE_GO_REST_READ_SECRET "$(openssl rand -hex 32)" \
+#     DECREE_GO_SECRET "$(openssl rand -hex 32)" \
+#     DECREE_GO_APPROVE_SECRET "$(openssl rand -hex 32)" \
+#     DECREE_GO_READ_SECRET "$(openssl rand -hex 32)" \
 #     COMFY_SECRET "$(openssl rand -hex 32)" > .env
 #   chmod 600 .env
 #   docker compose run --rm api -check
@@ -17,7 +17,7 @@ services:
   # endpoint serves: .decree/ is read-only but for inbox/, and nothing else
   # of the project is mounted.
   api:
-    image: ghcr.io/jtmckay/decree-go-rest:latest
+    image: ghcr.io/jtmckay/decree-go:latest
     restart: unless-stopped
     # On SIGTERM it finishes in-flight requests, for up to 10 s.
     stop_grace_period: 15s
@@ -30,14 +30,14 @@ services:
     ports:
       # Localhost only; put a TLS reverse proxy in front of it.
       - 127.0.0.1:8801:8801
-    # Each secret_env of .decree/decree-go-rest.yml, read from .env.
+    # Each secret_env of .decree/decree-go.yml, read from .env.
     environment:
-      DECREE_GO_REST_SECRET: ${DECREE_GO_REST_SECRET:?set it in .env}
-      DECREE_GO_REST_APPROVE_SECRET: ${DECREE_GO_REST_APPROVE_SECRET:?set it in .env}
-      DECREE_GO_REST_READ_SECRET: ${DECREE_GO_REST_READ_SECRET:?set it in .env}
+      DECREE_GO_SECRET: ${DECREE_GO_SECRET:?set it in .env}
+      DECREE_GO_APPROVE_SECRET: ${DECREE_GO_APPROVE_SECRET:?set it in .env}
+      DECREE_GO_READ_SECRET: ${DECREE_GO_READ_SECRET:?set it in .env}
       COMFY_SECRET: ${COMFY_SECRET:?set it in .env}
       # Serve GET /openapi.json (no auth; it lists every path).
-      # DECREE_GO_REST_OPENAPI: "true"
+      # DECREE_GO_OPENAPI: "true"
 
   # Runs the machines' scripts: build daemon/Dockerfile with what they need.
   # It sees the whole project, read-write, and publishes no port.

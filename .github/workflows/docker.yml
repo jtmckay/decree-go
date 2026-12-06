@@ -1,5 +1,5 @@
 # Tests, then builds the image of the Dockerfile and publishes it to
-# ghcr.io/jtmckay/decree-go-rest:
+# ghcr.io/jtmckay/decree-go:
 #   - a tag v1.2.3 pushes 1.2.3, 1.2 and latest (a pre-release such as
 #     v1.3.0-rc.1 pushes only its own tag);
 #   - a push to main pushes main and sha-<commit>;
@@ -48,7 +48,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/jtmckay/decree-go
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}

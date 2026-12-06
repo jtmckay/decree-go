@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// MinDecreeVersion is the oldest decree decree-go-rest works with: 0.6.0.
+// MinDecreeVersion is the oldest decree decree-go works with: 0.6.0.
 // Only major and minor are compared, so a 0.6.0 release candidate, such
 // as 0.6.0-rc.4, counts as 0.6.
 var MinDecreeVersion = [2]int{0, 6}

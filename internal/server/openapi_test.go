@@ -14,7 +14,7 @@ import (
 // getOpenAPI requests GET /openapi.json from h, with no secret.
 func getOpenAPI(t *testing.T, h http.Handler) (raw string, doc map[string]any) {
 	t.Helper()
-	hr := httptest.NewRequest(http.MethodGet, "http://decree-go-rest.test/openapi.json", nil)
+	hr := httptest.NewRequest(http.MethodGet, "http://decree-go.test/openapi.json", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, hr)
 	if rec.Code != http.StatusOK {

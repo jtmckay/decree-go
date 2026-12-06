@@ -12,12 +12,12 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
-const schemaFile = "../../decree-go-rest.schema.json"
+const schemaFile = "../../decree-go.schema.json"
 
-// compileSchema compiles decree-go-rest.schema.json. Its draft 2020-12
+// compileSchema compiles decree-go.schema.json. Its draft 2020-12
 // metaschema is built into the validator, so nothing is fetched.
 func compileSchema(t *testing.T) *jsonschema.Schema {
 	t.Helper()
@@ -32,10 +32,10 @@ func compileSchema(t *testing.T) *jsonschema.Schema {
 	}
 	c := jsonschema.NewCompiler()
 	c.AssertFormat()
-	if err := c.AddResource("decree-go-rest.schema.json", doc); err != nil {
+	if err := c.AddResource("decree-go.schema.json", doc); err != nil {
 		t.Fatal(err)
 	}
-	s, err := c.Compile("decree-go-rest.schema.json")
+	s, err := c.Compile("decree-go.schema.json")
 	if err != nil {
 		t.Fatalf("%s: %v", schemaFile, err)
 	}
@@ -61,17 +61,17 @@ func yamlInstance(t *testing.T, src string) any {
 }
 
 // TestAcceptanceExampleMatchesSchema is the second acceptance criterion:
-// example/.decree/decree-go-rest.yml passes decree-go-rest.schema.json.
+// example/.decree/decree-go.yml passes decree-go.schema.json.
 func TestAcceptanceExampleMatchesSchema(t *testing.T) {
-	example, err := os.ReadFile("../../example/.decree/decree-go-rest.yml")
+	example, err := os.ReadFile("../../example/.decree/decree-go.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(string(example), schemaLine) {
-		t.Errorf("example/.decree/decree-go-rest.yml does not start with %q", schemaLine)
+		t.Errorf("example/.decree/decree-go.yml does not start with %q", schemaLine)
 	}
 	if err := compileSchema(t).Validate(yamlInstance(t, string(example))); err != nil {
-		t.Errorf("example/.decree/decree-go-rest.yml does not match the schema:\n%v", err)
+		t.Errorf("example/.decree/decree-go.yml does not match the schema:\n%v", err)
 	}
 }
 

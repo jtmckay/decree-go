@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 const extraEndpoint = `
@@ -26,7 +26,7 @@ const extraEndpoint = `
 // the old one, with a modification time that is surely different.
 func replaceFile(t *testing.T, path, content string, mod time.Time) {
 	t.Helper()
-	tmp := filepath.Join(filepath.Dir(path), ".decree-go-rest.yml.tmp")
+	tmp := filepath.Join(filepath.Dir(path), ".decree-go.yml.tmp")
 	write(t, tmp, content)
 	if err := os.Chtimes(tmp, mod, mod); err != nil {
 		t.Fatal(err)
@@ -57,7 +57,7 @@ func liveDo(t *testing.T, l *Live, r req) int {
 	if r.method == "" {
 		r.method = http.MethodPost
 	}
-	hr := httptest.NewRequest(r.method, "http://decree-go-rest.test"+r.path, strings.NewReader(r.body))
+	hr := httptest.NewRequest(r.method, "http://decree-go.test"+r.path, strings.NewReader(r.body))
 	if r.bearer != "" {
 		hr.Header.Set("Authorization", "Bearer "+r.bearer)
 	}
@@ -333,7 +333,7 @@ func TestReloadReplySecret(t *testing.T) {
 	newApproveSecret := strings.Repeat("n", 33)
 	t.Setenv("NEW_APPROVE_SECRET", newApproveSecret)
 
-	cfg := strings.Replace(exampleConfig(t), "secret_env: DECREE_GO_REST_APPROVE_SECRET", "secret_env: NEW_APPROVE_SECRET", 1)
+	cfg := strings.Replace(exampleConfig(t), "secret_env: DECREE_GO_APPROVE_SECRET", "secret_env: NEW_APPROVE_SECRET", 1)
 	if cfg == exampleConfig(t) {
 		t.Fatal("the example config has no reply secret to change")
 	}

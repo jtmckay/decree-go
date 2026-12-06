@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -35,8 +35,8 @@ func freeAddr(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// TestServeUntilSIGTERM runs decree-go-rest on the example config: it listens
-// on DECREE_GO_REST_LISTEN, runs decree under umask 027, and on SIGTERM
+// TestServeUntilSIGTERM runs decree-go on the example config: it listens
+// on DECREE_GO_LISTEN, runs decree under umask 027, and on SIGTERM
 // finishes the in-flight request before it exits 0.
 func TestServeUntilSIGTERM(t *testing.T) {
 	old := syscall.Umask(0o022)
@@ -45,12 +45,12 @@ func TestServeUntilSIGTERM(t *testing.T) {
 	path, stub := exampleProject(t)
 	stub.SetEmitSleep(t, "1")
 	addr := freeAddr(t)
-	t.Setenv("DECREE_GO_REST_LISTEN", addr)
+	t.Setenv("DECREE_GO_LISTEN", addr)
 
 	exited := make(chan int, 1)
 	var stderr strings.Builder
 	go func() { exited <- run([]string{"-config", path}, &strings.Builder{}, &stderr) }()
-	waitFor(t, "decree-go-rest to listen", func() bool {
+	waitFor(t, "decree-go to listen", func() bool {
 		resp, err := http.Get("http://" + addr + "/nope")
 		if err != nil {
 			return false
@@ -86,7 +86,7 @@ func TestServeUntilSIGTERM(t *testing.T) {
 			t.Errorf("exit %d, want 0; stderr %q", code, stderr.String())
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("decree-go-rest did not exit after SIGTERM")
+		t.Fatal("decree-go did not exit after SIGTERM")
 	}
 	if _, err := net.DialTimeout("tcp", addr, 100*time.Millisecond); err == nil {
 		t.Error("still accepting connections after exit")
@@ -117,8 +117,8 @@ func TestServeUntilSIGTERM(t *testing.T) {
 	}
 }
 
-// TestAcceptanceOpenAPIEnv: with DECREE_GO_REST_OPENAPI unset, false or
-// true, decree-go-rest starts and GET /openapi.json is a 404, a 404 or a
+// TestAcceptanceOpenAPIEnv: with DECREE_GO_OPENAPI unset, false or
+// true, decree-go starts and GET /openapi.json is a 404, a 404 or a
 // 200; with any other value it does not start.
 func TestAcceptanceOpenAPIEnv(t *testing.T) {
 	for _, c := range []struct {
@@ -134,7 +134,7 @@ func TestAcceptanceOpenAPIEnv(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			path, _ := exampleProject(t)
 			addr := freeAddr(t)
-			t.Setenv("DECREE_GO_REST_LISTEN", addr)
+			t.Setenv("DECREE_GO_LISTEN", addr)
 			t.Setenv(config.OpenAPIEnv, c.value)
 			if c.value == "-" {
 				os.Unsetenv(config.OpenAPIEnv)
@@ -151,7 +151,7 @@ func TestAcceptanceOpenAPIEnv(t *testing.T) {
 			var stderr strings.Builder
 			go func() { exited <- run([]string{"-config", path}, &strings.Builder{}, &stderr) }()
 			var status int
-			waitFor(t, "decree-go-rest to listen", func() bool {
+			waitFor(t, "decree-go to listen", func() bool {
 				resp, err := http.Get("http://" + addr + "/openapi.json")
 				if err != nil {
 					return false
@@ -172,8 +172,63 @@ func TestAcceptanceOpenAPIEnv(t *testing.T) {
 					t.Errorf("exit %d, want 0; stderr %q", code, stderr.String())
 				}
 			case <-time.After(10 * time.Second):
-				t.Fatal("decree-go-rest did not exit after SIGTERM")
+				t.Fatal("decree-go did not exit after SIGTERM")
 			}
 		})
+	}
+}
+
+// TestAcceptanceOldListenEnvIgnored: with the old name's LISTEN variable set and
+// DECREE_GO_LISTEN unset, decree-go starts on its default address, not
+// the old variable's (order 11). Should another process hold the default
+// port, the bind error still names the default address.
+func TestAcceptanceOldListenEnvIgnored(t *testing.T) {
+	path, _ := exampleProject(t)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "listen:") {
+			kept = append(kept, line)
+		}
+	}
+	write(t, path, strings.Join(kept, "\n"))
+	old := freeAddr(t)
+	t.Setenv("DECREE_GO"+"_REST_LISTEN", old)
+
+	stderr := &syncBuffer{}
+	exited := make(chan int, 1)
+	go func() { exited <- run([]string{"-config", path}, &strings.Builder{}, stderr) }()
+	code, running := -1, false
+	waitFor(t, "decree-go to listen or exit", func() bool {
+		select {
+		case code = <-exited:
+			return true
+		default:
+		}
+		running = strings.Contains(stderr.String(), `"msg":"listening"`)
+		return running
+	})
+	if _, err := net.DialTimeout("tcp", old, 100*time.Millisecond); err == nil {
+		t.Errorf("listening on %s, the old variable's address", old)
+	}
+	if running {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case code = <-exited:
+		case <-time.After(10 * time.Second):
+			t.Fatal("decree-go did not exit after SIGTERM")
+		}
+	}
+	logs := stderr.String()
+	if running && code != 0 {
+		t.Errorf("exit %d, want 0; stderr %q", code, logs)
+	}
+	if !strings.Contains(logs, config.DefaultListen) || strings.Contains(logs, old) {
+		t.Errorf("stderr should name %s and not %s:\n%s", config.DefaultListen, old, logs)
 	}
 }

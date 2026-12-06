@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 // MaxListing is the most entries a directory listing holds; a listing cut

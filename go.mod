@@ -1,4 +1,4 @@
-module github.com/jtmckay/decree-go-rest
+module github.com/jtmckay/decree-go
 
 go 1.22
 

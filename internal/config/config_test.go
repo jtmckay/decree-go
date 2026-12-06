@@ -22,7 +22,7 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv(ListenEnv, "")
 	t.Setenv(DaemonEnv, "")
 	dir := t.TempDir()
-	path := filepath.Join(dir, "decree-go-rest.yml")
+	path := filepath.Join(dir, "decree-go.yml")
 	writeFile(t, path, "endpoints:\n  - path: /notify\n    message: { machine: notify }\n")
 	c, err := Load(path)
 	if err != nil {
@@ -35,7 +35,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"project", c.Project, ""},
 		{"project dir", c.ProjectDir, dir},
 		{"listen", c.Listen, "127.0.0.1:8801"},
-		{"secret_env", c.SecretEnv, "DECREE_GO_REST_SECRET"},
+		{"secret_env", c.SecretEnv, "DECREE_GO_SECRET"},
 		{"decree", c.Decree, "decree"},
 		{"daemon.enabled", c.Daemon.Enabled, true},
 		{"daemon.interval", c.Daemon.Interval.Std(), 2 * time.Second},
@@ -44,7 +44,7 @@ func TestLoadDefaults(t *testing.T) {
 		{"limits.rate_max", c.Limits.RateMax, 60},
 		{"limits.rate_fail_max", c.Limits.RateFailMax, 10},
 		{"endpoints[0].secret_env", c.Endpoints[0].SecretEnv, ""},
-		{"endpoints[0] effective secret_env", c.Endpoints[0].EffectiveSecretEnv(c), "DECREE_GO_REST_SECRET"},
+		{"endpoints[0] effective secret_env", c.Endpoints[0].EffectiveSecretEnv(c), "DECREE_GO_SECRET"},
 		{"endpoints[0].action", c.Endpoints[0].Action, "emit"},
 		{"endpoints[0].body", c.Endpoints[0].Body, "required"},
 		{"endpoints[0].patterns", len(c.Endpoints[0].Patterns), 0},
@@ -60,7 +60,7 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadAllKeys(t *testing.T) {
 	t.Setenv(ListenEnv, "")
 	dir := t.TempDir()
-	path := filepath.Join(dir, "conf", "decree-go-rest.yml")
+	path := filepath.Join(dir, "conf", "decree-go.yml")
 	writeFile(t, path, `project: ../proj
 listen: 0.0.0.0:9000
 secret_env: MY_SECRET
@@ -153,7 +153,7 @@ func TestReplyEndpointDefaults(t *testing.T) {
 // the directory above it, as in the container image.
 func TestLoadInDecreeDir(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, ".decree", "decree-go-rest.yml")
+	path := filepath.Join(dir, ".decree", "decree-go.yml")
 	writeFile(t, path, "endpoints: []\n")
 	c, err := Load(path)
 	if err != nil {
@@ -294,5 +294,28 @@ func TestRemovedKey(t *testing.T) {
 	// Nested, it is an ordinary unknown key.
 	if _, err := Parse([]byte("daemon: { " + RemovedKey + ": {} }\nendpoints: []\n")); err == nil || strings.Contains(err.Error(), "no longer accepted") {
 		t.Errorf("nested: %v", err)
+	}
+}
+
+// TestOldEnvNotRead: the variables of the old name, its prefix with REST_, are
+// not read; there is no fallback (order 11).
+func TestOldEnvNotRead(t *testing.T) {
+	old := "DECREE_GO" + "_REST_"
+	t.Setenv(ListenEnv, "")
+	t.Setenv(DaemonEnv, "")
+	t.Setenv(old+"LISTEN", "127.0.0.1:9999")
+	t.Setenv(old+"DAEMON", "false")
+	c, err := Parse([]byte("endpoints: []\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Listen != DefaultListen {
+		t.Errorf("listen = %s, want the default %s", c.Listen, DefaultListen)
+	}
+	if !c.Daemon.Enabled {
+		t.Errorf("daemon.enabled = false, want the default true")
+	}
+	if c.SecretEnv != "DECREE_GO_SECRET" {
+		t.Errorf("secret_env = %s, want DECREE_GO_SECRET", c.SecretEnv)
 	}
 }

@@ -1,4 +1,4 @@
-// Package config loads and validates decree-go-rest.yml (SPEC.md §3).
+// Package config loads and validates decree-go.yml (SPEC.md §3).
 package config
 
 import (
@@ -15,12 +15,12 @@ import (
 
 // Defaults of SPEC.md §3.
 const (
-	DefaultConfigPath = "./decree-go-rest.yml"
+	DefaultConfigPath = "./decree-go.yml"
 	// DefaultProject is the config's directory, or its parent when the
 	// config is in .decree/ (see Load).
 	DefaultProject      = "."
 	DefaultListen       = "127.0.0.1:8801"
-	DefaultSecretEnv    = "DECREE_GO_REST_SECRET"
+	DefaultSecretEnv    = "DECREE_GO_SECRET"
 	DefaultDecree       = "decree"
 	DefaultInterval     = 2 * time.Second
 	DefaultMaxBodyBytes = 262144
@@ -34,13 +34,13 @@ const (
 	DefaultAction    = ActionEmit
 
 	// ListenEnv overrides `listen` when set.
-	ListenEnv = "DECREE_GO_REST_LISTEN"
+	ListenEnv = "DECREE_GO_LISTEN"
 	// OpenAPIEnv switches GET /openapi.json on (true) or off (false, the
 	// default). It is read at startup.
-	OpenAPIEnv = "DECREE_GO_REST_OPENAPI"
+	OpenAPIEnv = "DECREE_GO_OPENAPI"
 	// DaemonEnv overrides `daemon.enabled` when set: true or false. The
 	// container image sets it to false.
-	DaemonEnv = "DECREE_GO_REST_DAEMON"
+	DaemonEnv = "DECREE_GO_DAEMON"
 )
 
 // Body rules of an endpoint.
@@ -61,7 +61,7 @@ const (
 	ActionRead = "read"
 )
 
-// Config is a loaded decree-go-rest.yml.
+// Config is a loaded decree-go.yml.
 type Config struct {
 	// File is the absolute path of the config file.
 	File string `yaml:"-"`
@@ -236,7 +236,7 @@ func defaults() Config {
 }
 
 // Load reads the config file at path and applies the defaults and the
-// DECREE_GO_REST_LISTEN and DECREE_GO_REST_DAEMON overrides. It does not validate beyond the YAML: unknown
+// DECREE_GO_LISTEN and DECREE_GO_DAEMON overrides. It does not validate beyond the YAML: unknown
 // keys and malformed values are errors, everything else is Validate's job.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)

@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 // window is one fixed-window rate budget (SPEC.md §6). It is global: every

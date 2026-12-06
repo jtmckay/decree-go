@@ -1,6 +1,6 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/jtmckay/decree-go-rest/main/decree-go-rest.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jtmckay/decree-go/main/decree-go.schema.json
 listen: 127.0.0.1:8801 # keep it on localhost behind a reverse proxy
-secret_env: DECREE_GO_REST_SECRET # the default bearer secret, read from this environment variable
+secret_env: DECREE_GO_SECRET # the default bearer secret, read from this environment variable
 decree: decree # the decree binary; a name on PATH or a path
 
 daemon:
@@ -39,7 +39,7 @@ endpoints:
   # Answering a run's question, such as an approval, deserves its own secret.
   - path: /approve/{wait_id}
     action: reply # reply to a run waiting in a reply state
-    secret_env: DECREE_GO_REST_APPROVE_SECRET
+    secret_env: DECREE_GO_APPROVE_SECRET
     patterns: { wait_id: "[A-Za-z0-9._-]{1,128}" }
     body: optional # the note
     reply:
@@ -50,7 +50,7 @@ endpoints:
   # Nothing outside .decree/machines/gpu_lease/state/ is reachable.
   - path: /leases/by-id/{id}
     action: read # GET and HEAD; never runs decree
-    secret_env: DECREE_GO_REST_READ_SECRET # state/ holds anything the machine writes
+    secret_env: DECREE_GO_READ_SECRET # state/ holds anything the machine writes
     patterns: { id: "[0-9TZ.-]+-[a-f0-9]{6}" }
     read:
       machine: gpu_lease

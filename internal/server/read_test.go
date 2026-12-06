@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 // readConfig has a read endpoint of each form, and an emit endpoint.
@@ -23,11 +23,11 @@ const readConfig = `limits:
 endpoints:
   - path: /leases
     action: read
-    secret_env: DECREE_GO_REST_READ_SECRET
+    secret_env: DECREE_GO_READ_SECRET
     read: { machine: gpu_lease, path: status/leases }
   - path: /leases/by-id/{id}
     action: read
-    secret_env: DECREE_GO_REST_READ_SECRET
+    secret_env: DECREE_GO_READ_SECRET
     patterns: { id: "[0-9TZ.-]+-[a-f0-9]{6}" }
     read: { machine: gpu_lease, path: "status/leases/{{id}}.json" }
   - path: /registry

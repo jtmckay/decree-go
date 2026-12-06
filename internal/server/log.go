@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 // requestRecord is what the handlers add to a request's log record.

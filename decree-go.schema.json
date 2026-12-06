@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/jtmckay/decree-go-rest/main/decree-go-rest.schema.json",
-  "title": "decree-go-rest.yml",
-  "description": "The config of decree-go-rest, the HTTP front door of a decree 0.6 project (SPEC.md §3). Every key is optional except `endpoints`, each endpoint's `path`, an emit endpoint's `message.machine`, a reply endpoint's `reply.to` and `reply.event`, a read endpoint's `read.machine`, and a resolvable secret. This schema checks the shape; `decree-go-rest -check` checks the rest: that paths do not conflict, patterns compile, placeholders are path parameters, machines and their data exist, secrets are set, and decree runs. GET /openapi.json is switched by the environment variable DECREE_GO_REST_OPENAPI, not by this file.",
+  "$id": "https://raw.githubusercontent.com/jtmckay/decree-go/main/decree-go.schema.json",
+  "title": "decree-go.yml",
+  "description": "The config of decree-go, the HTTP front door of a decree 0.6 project (SPEC.md §3). Every key is optional except `endpoints`, each endpoint's `path`, an emit endpoint's `message.machine`, a reply endpoint's `reply.to` and `reply.event`, a read endpoint's `read.machine`, and a resolvable secret. This schema checks the shape; `decree-go -check` checks the rest: that paths do not conflict, patterns compile, placeholders are path parameters, machines and their data exist, secrets are set, and decree runs. GET /openapi.json is switched by the environment variable DECREE_GO_OPENAPI, not by this file.",
   "type": "object",
   "additionalProperties": false,
   "required": ["endpoints"],
@@ -16,11 +16,11 @@
       "type": "string",
       "minLength": 1,
       "default": "127.0.0.1:8801",
-      "description": "The address to listen on, host:port. Keep it on localhost behind a TLS reverse proxy. Overridden by DECREE_GO_REST_LISTEN when that is set. Takes effect only on restart."
+      "description": "The address to listen on, host:port. Keep it on localhost behind a TLS reverse proxy. Overridden by DECREE_GO_LISTEN when that is set. Takes effect only on restart."
     },
     "secret_env": {
       "$ref": "#/$defs/envName",
-      "default": "DECREE_GO_REST_SECRET",
+      "default": "DECREE_GO_SECRET",
       "description": "The environment variable holding the default bearer secret, at least 32 characters (generate one with `openssl rand -hex 32`). Secrets never appear in this file, so it can be committed."
     },
     "decree": {
@@ -37,7 +37,7 @@
         "enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Supervise `decree daemon` in the project: start it before listening, restart it with back-off when it exits, and stop it on shutdown. The environment variable DECREE_GO_REST_DAEMON overrides it; the container image sets it to false."
+          "description": "Supervise `decree daemon` in the project: start it before listening, restart it with back-off when it exits, and stop it on shutdown. The environment variable DECREE_GO_DAEMON overrides it; the container image sets it to false."
         },
         "interval": {
           "$ref": "#/$defs/duration",

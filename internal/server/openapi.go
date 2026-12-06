@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 // OpenAPIVersion is the version of the OpenAPI document served at
@@ -76,7 +76,7 @@ func openAPI(c *config.Config) ([]byte, error) {
 	doc := document{
 		OpenAPI: OpenAPIVersion,
 		Info: obj{
-			"title":       "decree-go-rest",
+			"title":       "decree-go",
 			"version":     "1",
 			"description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, or serves files from one machine's state/ folder, read-only.",
 		},
@@ -365,7 +365,7 @@ var schemas = obj{
 }
 
 // pathParameter is a path parameter matching pattern, anchored as
-// decree-go-rest matches it, of at most maxLength bytes when that is not 0.
+// decree-go matches it, of at most maxLength bytes when that is not 0.
 func pathParameter(name, pattern string, maxLength int) obj {
 	schema := obj{"type": "string", "pattern": "^(?:" + pattern + ")$"}
 	if maxLength > 0 {

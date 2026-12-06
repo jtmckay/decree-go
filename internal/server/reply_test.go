@@ -16,7 +16,7 @@ const replyConfig = `endpoints:
     message: { machine: notify }
   - path: /approve/{wait_id}
     action: reply
-    secret_env: DECREE_GO_REST_APPROVE_SECRET
+    secret_env: DECREE_GO_APPROVE_SECRET
     patterns: { wait_id: '[A-Za-z0-9._-]{1,128}' }
     body: optional
     reply:

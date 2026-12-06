@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
-	"github.com/jtmckay/decree-go-rest/internal/decreetest"
+	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
 const (
@@ -51,7 +51,7 @@ func write(t *testing.T, path, content string) {
 // lines pointing at proj and the stub, and loads it.
 func load(t *testing.T, proj string, stub *decreetest.Stub, body string) *config.Config {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "decree-go-rest.yml")
+	path := filepath.Join(t.TempDir(), "decree-go.yml")
 	write(t, path, "project: "+proj+"\ndecree: "+stub.Path+"\n"+body)
 	c, err := config.Load(path)
 	if err != nil {
@@ -93,7 +93,7 @@ func TestValidateRules(t *testing.T) {
 	cases := []struct {
 		name  string
 		body  string
-		env   map[string]string // set on top of DECREE_GO_REST_SECRET=goodSecret; "-" unsets
+		env   map[string]string // set on top of DECREE_GO_SECRET=goodSecret; "-" unsets
 		setup func(t *testing.T, proj string, stub *decreetest.Stub)
 		want  []want
 	}{
@@ -272,23 +272,23 @@ func TestValidateRules(t *testing.T) {
 			want: []want{{"/approve", config.RuleConfig, `"maybe" is not required, optional or none`}}},
 
 		// Step 6: secrets.
-		{name: "secrets: default unset", body: ok, env: map[string]string{"DECREE_GO_REST_SECRET": "-"},
+		{name: "secrets: default unset", body: ok, env: map[string]string{"DECREE_GO_SECRET": "-"},
 			want: []want{
-				{"/notify", config.RuleSecrets, "DECREE_GO_REST_SECRET is not set"},
+				{"/notify", config.RuleSecrets, "DECREE_GO_SECRET is not set"},
 			}},
-		{name: "secrets: blank", body: ok, env: map[string]string{"DECREE_GO_REST_SECRET": strings.Repeat(" ", 40)},
-			want: []want{{"/notify", config.RuleSecrets, "DECREE_GO_REST_SECRET is blank"}}},
-		{name: "secrets: short", body: ok, env: map[string]string{"DECREE_GO_REST_SECRET": goodSecret[:31]},
+		{name: "secrets: blank", body: ok, env: map[string]string{"DECREE_GO_SECRET": strings.Repeat(" ", 40)},
+			want: []want{{"/notify", config.RuleSecrets, "DECREE_GO_SECRET is blank"}}},
+		{name: "secrets: short", body: ok, env: map[string]string{"DECREE_GO_SECRET": goodSecret[:31]},
 			want: []want{{"/notify", config.RuleSecrets, "is 31 characters, at least 32"}}},
 		{name: "secrets: endpoint's own unset", body: "endpoints:\n  - path: /notify\n    secret_env: OTHER_SECRET\n    message: { machine: notify }\n",
 			env: map[string]string{"OTHER_SECRET": "-"}, want: []want{{"/notify", config.RuleSecrets, "OTHER_SECRET is not set"}}},
 		{name: "secrets: default unused needs no value", body: "endpoints:\n  - path: /notify\n    secret_env: OTHER_SECRET\n    message: { machine: notify }\n",
-			env: map[string]string{"DECREE_GO_REST_SECRET": "-", "OTHER_SECRET": otherSecret}},
-		{name: "secrets: custom default name", body: "secret_env: MY_SECRET\n" + ok, env: map[string]string{"DECREE_GO_REST_SECRET": "-", "MY_SECRET": otherSecret}},
+			env: map[string]string{"DECREE_GO_SECRET": "-", "OTHER_SECRET": otherSecret}},
+		{name: "secrets: custom default name", body: "secret_env: MY_SECRET\n" + ok, env: map[string]string{"DECREE_GO_SECRET": "-", "MY_SECRET": otherSecret}},
 		{name: "secrets: empty secret_env", body: "secret_env: ''\n" + ok,
 			want: []want{{"/notify", config.RuleSecrets, "no secret_env"}}},
 		{name: "secrets: reply endpoint's own, default unset", body: "endpoints:\n  - path: /approve\n    action: reply\n    secret_env: APPROVE_SECRET\n    reply: { to: r, event: approve }\n",
-			env: map[string]string{"DECREE_GO_REST_SECRET": "-", "APPROVE_SECRET": otherSecret}},
+			env: map[string]string{"DECREE_GO_SECRET": "-", "APPROVE_SECRET": otherSecret}},
 		{name: "secrets: reply endpoint's own short", body: "endpoints:\n  - path: /approve\n    action: reply\n    secret_env: APPROVE_SECRET\n    reply: { to: r, event: approve }\n",
 			env: map[string]string{"APPROVE_SECRET": goodSecret[:31]}, want: []want{{"/approve", config.RuleSecrets, "APPROVE_SECRET is 31 characters, at least 32"}}},
 
@@ -318,7 +318,7 @@ func TestValidateRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(config.ListenEnv, "")
-			t.Setenv("DECREE_GO_REST_SECRET", goodSecret)
+			t.Setenv("DECREE_GO_SECRET", goodSecret)
 			t.Setenv("OTHER_SECRET", "")
 			os.Unsetenv("OTHER_SECRET")
 			for k, v := range tc.env {
@@ -349,7 +349,7 @@ const replyOK = `endpoints:
 `
 
 func TestValidateReportsEveryErrorTogether(t *testing.T) {
-	t.Setenv("DECREE_GO_REST_SECRET", "short")
+	t.Setenv("DECREE_GO_SECRET", "short")
 	proj := newProject(t)
 	stub := decreetest.New(t)
 	stub.SetVersion(t, "decree 0.4.0")
@@ -387,7 +387,7 @@ func TestValidateReportsEveryErrorTogether(t *testing.T) {
 }
 
 func TestValidateRunsDecreeInProject(t *testing.T) {
-	t.Setenv("DECREE_GO_REST_SECRET", goodSecret)
+	t.Setenv("DECREE_GO_SECRET", goodSecret)
 	proj := newProject(t)
 	stub := decreetest.New(t)
 	c := load(t, proj, stub, "endpoints:\n  - path: /notify\n    message: { machine: notify }\n")
@@ -401,7 +401,7 @@ func TestValidateRunsDecreeInProject(t *testing.T) {
 }
 
 func TestValidateSkipDecree(t *testing.T) {
-	t.Setenv("DECREE_GO_REST_SECRET", goodSecret)
+	t.Setenv("DECREE_GO_SECRET", goodSecret)
 	proj := newProject(t)
 	stub := decreetest.New(t)
 	stub.SetVersion(t, "decree 0.1.0")
@@ -415,11 +415,11 @@ func TestValidateSkipDecree(t *testing.T) {
 }
 
 func TestDecreeOnPathAndRelative(t *testing.T) {
-	t.Setenv("DECREE_GO_REST_SECRET", goodSecret)
+	t.Setenv("DECREE_GO_SECRET", goodSecret)
 	proj := newProject(t)
 	stub := decreetest.New(t)
 	stub.OnPath(t)
-	path := filepath.Join(stub.Dir, "decree-go-rest.yml")
+	path := filepath.Join(stub.Dir, "decree-go.yml")
 	ep := "endpoints:\n  - path: /notify\n    message: { machine: notify }\n"
 	for _, d := range []string{"decree", "./decree"} {
 		write(t, path, "project: "+proj+"\ndecree: "+d+"\n"+ep)
