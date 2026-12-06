@@ -5,7 +5,7 @@ machine: develop
 
 ## Overview
 
-decree-go-rest is about to gain NATS and MCP front doors beside HTTP (orders 13–15), so "rest" no longer describes it. The GitHub repository is already `jtmckay/decree-go`. Rename everything else to match, as a clean break: no old name is accepted, as with order 07's rename.
+decree-go-rest is about to gain NATS and MCP front doors beside HTTP (orders 13–16), so "rest" no longer describes it. The GitHub repository is already `jtmckay/decree-go`. Rename everything else to match, as a clean break: no old name is accepted, as with order 07's rename.
 
 ## Outcome
 

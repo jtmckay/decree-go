@@ -5,7 +5,7 @@ machine: develop
 
 ## Overview
 
-A caller learns how its run went only by polling `GET /runs/{id}`. decree 0.6.3's socket streams every run event (`events.subscribe`, decree's `docs/reference/socket.md`):
+A caller has no way to learn how its run went: decree-go has no run-status endpoint (order 08 removed the built-in one). decree 0.6.3's socket streams every run event (`events.subscribe`, decree's `docs/reference/socket.md`):
 
 - at least once, deduplicated by `(run, event.seq)`;
 - with a cursor to replay from after a disconnect;

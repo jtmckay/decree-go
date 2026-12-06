@@ -1,7 +1,7 @@
 ---
 machine: develop
 ---
-# 15: MCP
+# 16: MCP
 
 ## Overview
 
@@ -30,7 +30,7 @@ Prior art:
   - OAuth is out of scope, as for HTTP.
 - **Tools.**
   - **One tool per configured `emit` endpoint.** Its input schema is the machine's typed params, built as the OpenAPI document builds them. It draws from the same credit gate as HTTP and NATS, and answers with the run id, or with a tool error that says whether to retry later (`-32001`, no daemon) or not at all (`-32602`).
-  - **`run_status { id }`** returns the run's status, as `GET /runs/{id}` does.
+  - **`run_status { id }`** returns the run's status, as a `status` endpoint does (order 15). It is always offered, needing no `status` endpoint in the config.
   - **`reply_<machine> { to, event, note? }`** exists only for machines listed in `mcp.reply_machines`; there are none by default. A `reply` state is often a person's approval, and nothing in decree stops a model from answering it, so this list is the only guard. SPEC.md and the README say so.
   - Each emit tool's description says that a call that times out may have queued the message.
 - **Resources.**
@@ -44,7 +44,7 @@ Prior art:
 
 - New dependency: `github.com/modelcontextprotocol/go-sdk` only.
 - MCP writes go through the socket like every other write. decree-go writes nothing into `.decree/`.
-- HTTP and NATS endpoints behave exactly as after order 14.
+- HTTP and NATS endpoints behave exactly as after order 15.
 - Tests use the SDK's in-memory or `httptest` transport and order 12's stub daemon. They cover each tool, the auth and budget order, the reply allowlist, and a resource update on a run event.
 - If SPEC.md and this order disagree in a way you cannot settle, write the question to `STOP` in the run directory and end without further changes.
 - The gate passes: `gofmt -l .` lists nothing, and `go vet ./...` and `go test -race ./...` pass.

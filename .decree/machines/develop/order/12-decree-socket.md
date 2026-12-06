@@ -14,7 +14,7 @@ decree 0.6.3's daemon serves a socket, `.decree/daemon.sock` (decree's `docs/ref
 - **Credits:** `credits` and `credits.watch` say how many more messages each machine's `queue` takes. A machine with no `queue` has credits `null`.
 - **Errors:** `-32602` invalid, `-32001` queue full (`data: { machine, queue }`), `-32603` internal (nothing queued).
 
-Move decree-go to decree 0.6.3, and make every write go through the socket. The same client is the base for the NATS and MCP front doors (orders 13–15).
+Move decree-go to decree 0.6.3, and make every write go through the socket. The same client is the base for the NATS and MCP front doors (orders 13–16).
 
 Prior art:
 
@@ -39,7 +39,7 @@ Prior art:
 
   | decree's answer | `emit` | `reply` |
   | --- | --- | --- |
-  | `{ id }`, or `{ id, duplicate: true }` | `202 { "id", "machine" }`, `Location: /runs/{id}` | `202 { "id", "to", "event" }`, `Location: /runs/{id}` |
+  | `{ id }`, or `{ id, duplicate: true }` | `202 { "id", "machine" }` | `202 { "id", "to", "event" }` |
   | `-32602` | `400` with decree's message | `409` with decree's message |
   | `-32001`, or the gate at 0 | `503`, `Retry-After: 1` | `503`, `Retry-After: 1` |
   | `-32603`, or not connected | `503`, `Retry-After: 1` | `503`, `Retry-After: 1` |
@@ -49,7 +49,7 @@ Prior art:
   - A socket call that has no answer within 10 s (today's emit timeout) is a `503`, and its credit is returned.
 - **`Idempotency-Key`.** An `emit` request's `Idempotency-Key` header (1–255 printable ASCII; anything else is a `400`) is sent as `idempotency_key` = `http:<endpoint path>:<key>`. The response echoes the header, and a repeat answers the same `202` and id as the first.
 - **Trace context.** `traceparent` and `tracestate` pass through as today.
-- **Unchanged:** the `read` endpoints and `GET /runs/{id}` stay file-based and work with no daemon.
+- **Unchanged:** the `read` endpoints stay file-based and work with no daemon. There is no run-status endpoint yet; order 15 adds one.
 - **Health.** `/healthz` lists the socket as a dependency. It is unhealthy while not connected, except during a start-up grace period (default 10 s), so a supervised daemon can come up first.
 - **Containers.** decree-go needs no write access to `inbox/`, only permission to connect to the socket, which means running as `inbox/`'s owner or in its group. SPEC §10's least-privilege text, the Dockerfile's comments and `example/compose.yml` say so: one uid/gid for both containers, and `.decree/` on a local volume.
 - **Example.** The example project has a machine with `queue:` set, so a full queue and the `503` can be tried.
@@ -69,7 +69,7 @@ Prior art:
 
 - **Given** a running daemon and an `emit` endpoint
   **When** it receives an authenticated POST
-  **Then** it answers 202 with `{ "id" }` and `Location: /runs/<id>`, and no `decree` process was started
+  **Then** it answers 202 with `{ "id", "machine" }`, and no `decree` process was started
 
 - **Given** the same request sent twice with `Idempotency-Key: k1`
   **When** both are answered
@@ -84,8 +84,8 @@ Prior art:
   **Then** the first is 202 and the second is 409 with decree's message
 
 - **Given** no daemon serving the socket
-  **When** an `emit` request arrives, `GET /runs/<id>` is asked for, and `/healthz` is checked after the grace period
-  **Then** the emit is 503 with `Retry-After`, the run is served from its files, and `/healthz` is unhealthy, naming the socket
+  **When** an `emit` request arrives, a `read` endpoint is asked for a file, and `/healthz` is checked after the grace period
+  **Then** the emit is 503 with `Retry-After`, the file is served, and `/healthz` is unhealthy, naming the socket
 
 - **Given** an `emit` endpoint whose machine types `rounds` as an integer, and a body that starts with `---\nmachine: other\n---`
   **When** it receives `rounds=2`, then `rounds=two`
