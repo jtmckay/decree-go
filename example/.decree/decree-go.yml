@@ -55,3 +55,30 @@ endpoints:
     read:
       machine: gpu_lease
       path: "status/leases/{{id}}.json" # under .decree/machines/gpu_lease/state/
+
+  # One run's status: what `decree status <id> --format json` prints,
+  # unchanged, or a 404 for an unknown run. A run's events hold what its
+  # scripts and decisions put in them, so it takes the read secret.
+  - path: /runs/{id}
+    action: status # GET and HEAD; runs `decree status`, read-only
+    secret_env: DECREE_GO_READ_SECRET
+    patterns: { id: '[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{6}' }
+    status: { run: "{{id}}" }
+
+# The same over NATS request-reply (SPEC.md §15), for a deployment with a
+# NATS server: a request { "id": "<run id>" } on decree.runs.get answers the
+# run's status, and { "path": "<file>" } on decree.read.leases a file below
+# status/leases/ ({} its listing). The NATS account's publish permissions
+# on each subject are the only guard. Add the top-level block
+#
+# nats:
+#   url: nats://nats:4222
+#   creds_env: DECREE_GO_NATS_CREDS
+#
+# and, under endpoints:
+#
+#   - nats: { subject: decree.runs.get }
+#     action: status
+#   - nats: { subject: decree.read.leases }
+#     action: read
+#     read: { machine: gpu_lease, path: status/leases }

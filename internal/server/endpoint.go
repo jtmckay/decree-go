@@ -40,6 +40,9 @@ type endpoint struct {
 	// readPath, possibly holding placeholders, under stateDir, the
 	// machine's state/ folder.
 	stateDir, readPath string
+	// run is the run id a status endpoint reports, possibly holding
+	// placeholders.
+	run string
 }
 
 type pathParam struct {
@@ -73,6 +76,12 @@ func newEndpoint(c *config.Config, ce config.Endpoint) (*endpoint, error) {
 		e.params = append(e.params, pathParam{name: name, re: re})
 	}
 	switch ce.Action {
+	case config.ActionStatus:
+		if ce.Status == nil {
+			return nil, errors.New("action: status without status")
+		}
+		e.run = ce.Status.Run
+		return e, nil
 	case config.ActionRead:
 		if ce.Read == nil {
 			return nil, errors.New("action: read without read")
@@ -132,6 +141,10 @@ func (s *Server) serveEndpoint(w http.ResponseWriter, r *http.Request, e *endpoi
 	}
 	if e.action == config.ActionRead {
 		s.serveRead(w, r, e, values)
+		return
+	}
+	if e.action == config.ActionStatus {
+		s.serveStatus(w, r, e, values)
 		return
 	}
 

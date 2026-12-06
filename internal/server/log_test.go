@@ -188,6 +188,7 @@ func testLogRoutes(t *testing.T, openapi bool) {
 		"POST /comfy/{type}/{name} -> comfy_image [emit]",
 		"POST /approve/{wait_id} [reply]",
 		"GET /leases/by-id/{id} -> gpu_lease [read]",
+		"GET /runs/{id} [status]",
 		"GET /healthz (reserved)",
 		"GET /openapi.json (reserved)",
 	}

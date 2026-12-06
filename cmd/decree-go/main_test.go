@@ -91,8 +91,8 @@ func runCLI(args ...string) (code int, stdout, stderr string) {
 func TestCheckExampleOK(t *testing.T) {
 	path, stub := exampleProject(t)
 	code, out, errOut := runCLI("-check", "-config", path)
-	if code != 0 || out != "config ok: 5 endpoints\n" {
-		t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and \"config ok: 5 endpoints\"", code, out, errOut)
+	if code != 0 || out != "config ok: 6 endpoints\n" {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and \"config ok: 6 endpoints\"", code, out, errOut)
 	}
 	if calls := stub.Calls(t); len(calls) != 2 {
 		t.Errorf("decree calls = %q, want --version and check", calls)
@@ -121,7 +121,7 @@ func TestCheckDefaultConfigPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chdir(wd)
-	if code, out, errOut := runCLI("-check"); code != 0 || out != "config ok: 5 endpoints\n" {
+	if code, out, errOut := runCLI("-check"); code != 0 || out != "config ok: 6 endpoints\n" {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 }

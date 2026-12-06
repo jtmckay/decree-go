@@ -45,14 +45,14 @@ func (s *spec) sameSource(o *spec) bool {
 	return s.src == o.src && s.action == o.action
 }
 
-// specs builds the spec of each NATS endpoint of a validated config. The
-// types of each machine's data are read now, as the HTTP endpoints read
-// them.
+// specs builds the spec of each NATS emit and reply endpoint of a
+// validated config. The types of each machine's data are read now, as the
+// HTTP endpoints read them.
 func specs(c *config.Config) (map[string]*spec, error) {
 	out := map[string]*spec{}
 	for _, e := range c.Endpoints {
-		if e.NATS == nil {
-			continue
+		if e.NATS == nil || e.IsNATSRequest() {
+			continue // HTTP, or a status or read endpoint: the service answers it
 		}
 		s := &spec{name: e.Name(), action: e.Action, src: *e.NATS}
 		if e.Action == config.ActionEmit {

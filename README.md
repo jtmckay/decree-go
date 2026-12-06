@@ -1,6 +1,6 @@
 # decree-go
 
-decree-go is the HTTP and NATS front door of a [decree](https://github.com/jtmckay/decree) 0.6.3 project. Endpoints defined in one YAML file turn authenticated `POST`s into decree messages, always handed to the running daemon over its socket, `.decree/daemon.sock`, so ids, durable writes, validation of the machine and its typed `params`, idempotency keys, queue bounds and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through the socket's `reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status. An endpoint can also take its messages from a NATS JetStream consumer ([below](#nats-ingress)). It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
+decree-go is the HTTP and NATS front door of a [decree](https://github.com/jtmckay/decree) 0.6.3 project. Endpoints defined in one YAML file turn authenticated `POST`s into decree messages, always handed to the running daemon over its socket, `.decree/daemon.sock`, so ids, durable writes, validation of the machine and its typed `params`, idempotency keys, queue bounds and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through the socket's `reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status, or answer one run's status. An endpoint can also take its messages from a NATS JetStream consumer, and a `status` or `read` endpoint can answer NATS requests ([below](#nats-ingress)). It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
 
 ## Install
 
@@ -58,7 +58,7 @@ Every key of the config, with its default, is in [SPEC.md §3](SPEC.md#3-configu
 
 ## Endpoints
 
-Every configured endpoint takes `Authorization: Bearer <secret>`, and has an `action` ([SPEC.md §3](SPEC.md#3-configuration-decree-goyml)). `emit` and `reply` take a `POST`; `read` takes `GET` and `HEAD`:
+Every configured endpoint takes `Authorization: Bearer <secret>`, and has an `action` ([SPEC.md §3](SPEC.md#3-configuration-decree-goyml)). `emit` and `reply` take a `POST`; `read` and `status` take `GET` and `HEAD`:
 
 - **`emit`** (the default) queues a new message with the socket's `emit`, for the config's machine and params, each param converted to the type the machine's `data` gives it (`rounds=2` is the integer 2; `rounds=two` is a 400 naming `rounds`). The body is opaque UTF-8 text and stays the body: over the socket it is never read as frontmatter. It answers **202** with `{"id", "machine"}` once decree owns the message, and 400 when decree rejects it (with decree's message).
 - **`reply`** replies to a run waiting in a `reply` state with the socket's `reply`, `to` and `event` from the config (`to` is a wait id, or a run id for its current wait). The body is the optional note, passed unchanged. It answers **202** with `{"id", "to", "event"}`, and 409 with decree's message when the run is not waiting, does not accept the event, or already has a reply.
@@ -116,7 +116,22 @@ curl -H "Authorization: Bearer $DECREE_GO_READ_SECRET" https://decree.example.co
 
 A script that polls can keep the `ETag` and send it back as `If-None-Match`, to get a `304` until the status changes.
 
-Each answers 401, 404, 405, 413 (not `read`) or 429 as [SPEC.md §4](SPEC.md#4-handling-a-request) describes; `emit` and `reply` answer 503 as above, and `read` 500 when reading the state fails. Every error is JSON, `{"error": "…"}`. A `read` endpoint is file-based and works with no daemon at all.
+- **`status`** answers one run's status: the JSON `decree status <id> --format json` prints, passed through unchanged, or a 404 when decree has no such run. It is the one request that runs `decree`, read-only, and it needs no daemon:
+
+```yaml
+  - path: /runs/{id}
+    action: status                  # GET and HEAD; runs `decree status`, read-only
+    secret_env: DECREE_GO_READ_SECRET
+    patterns: { id: '[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{6}' }
+    status: { run: '{{id}}' }
+```
+
+```sh
+curl -H "Authorization: Bearer $DECREE_GO_READ_SECRET" "http://127.0.0.1:8801/runs/$ID"
+# 200 with the run's status and events; 404 for an id with no run
+```
+
+Each answers 401, 404, 405, 413 (not `read` or `status`) or 429 as [SPEC.md §4](SPEC.md#4-handling-a-request) describes; `emit` and `reply` answer 503 as above, `read` 500 when reading the state fails, and `status` 500 when `decree status` fails. Every error is JSON, `{"error": "…"}`. A `read` endpoint is file-based, and a `status` endpoint runs `decree` itself: both work with no daemon at all.
 
 Besides the endpoints ([§7](SPEC.md#7-health-and-openapi)):
 
@@ -155,10 +170,26 @@ endpoints:
 - **Idempotent.** Each emit's `idempotency_key` is `nats:<stream>:<Nats-Msg-Id>`, or `nats:<stream>:<stream sequence>` without that header, so a redelivery after a lost ack is queued once. Publish with `Nats-Msg-Id` to get JetStream's own deduplication too.
 - **What happens to a message.** An id: acked. A full queue (`-32001`): held with `InProgress` until the credits rise, else nakked with a delay. Refused (`-32602`), or a subject token outside its `pattern`: published to `dead_letter` with its headers, if set, then termed, and logged with decree's message. decree unreachable (`-32603`, socket down, no answer): nakked with backoff, and nothing more is fetched until it is back.
 - **Subject tokens are input.** A param taken from a token must declare a `pattern`; `-check` rejects one without.
+- **Requests.** A `status` or `read` endpoint may take a `nats:` source holding only `subject`, a concrete subject: plain request-reply, no stream or consumer. decree-go serves them as one NATS service, `decree-go`, with a service endpoint each, so `nats micro ls` finds them. A `status` request is `{"id": "<run id>"}` (the id is in the payload, since a run id holds a `.`), and its reply the same JSON as over HTTP; a `read` request is `{"path": "<below read.path>"}` or `{}`, and its reply the file's bytes, with `Content-Type`, `ETag` and `Last-Modified` headers, or the directory's listing. Errors carry the services API's `Nats-Service-Error` and `Nats-Service-Error-Code` headers, with the HTTP code that means the same: `400` (a bad payload or segment), `404` (no such run or file), `413` (a file over the server's `max_payload`), `500`.
+
+```yaml
+  - nats: { subject: decree.runs.get }
+    action: status
+  - nats: { subject: decree.read.leases }
+    action: read
+    read: { machine: gpu_lease, path: status/leases }
+```
+
+```sh
+nats request decree.runs.get '{"id": "20261205T060511.812166Z-611573"}'
+nats request decree.read.leases '{"path": "a.json"}'
+nats micro info decree-go
+```
+
 - **NATS only.** A config with only NATS endpoints is valid and needs no bearer secret; decree-go then serves just `/healthz` on `listen`, which can stay on localhost for the container's health check.
 - **Reloads** start and stop consumers and apply changed params; a change to the `nats:` block needs a restart. On SIGTERM decree-go stops fetching, acks the emits that got an id, and exits; JetStream redelivers the rest.
 
-**The NATS account is the only guard.** A NATS endpoint takes no bearer secret: whoever may publish to an ingress or reply subject can queue work, or answer a run's question, which is often a person's approval. So each reply subject is concrete (a wildcard is a config error), and only the service that may answer it should publish there. In the NATS server's config, a user that may publish to one reply subject and nothing else:
+**The NATS account is the only guard.** A NATS endpoint takes no bearer secret: whoever may publish to an ingress or reply subject can queue work, or answer a run's question, which is often a person's approval, and whoever may publish to a `status` or `read` subject can read what it answers. So each reply subject is concrete (a wildcard is a config error), and only the service that may answer it should publish there. In the NATS server's config, a user that may publish to one reply subject and nothing else:
 
 ```text
 authorization {
@@ -175,9 +206,22 @@ authorization {
 }
 ```
 
+A service that may ask for run status, and nothing else, is granted publish on that one request subject; its replies come back on its own inbox:
+
+```text
+      user: run-watcher
+      password: $RUN_WATCHER_PASSWORD
+      permissions: {
+        publish: { allow: ["decree.runs.get"] }  # this one request subject
+        subscribe: { allow: ["_INBOX.>"] }       # the replies
+      }
+```
+
+decree-go's own user then needs to subscribe to `decree.runs.get` (and each other request subject) and to `$SRV.>`, for the service's discovery, and to publish its replies (`allow_responses: true`).
+
 ## NATS egress
 
-decree-go has no run-status endpoint; instead it can publish every run event to JetStream, so any service can follow runs ([SPEC.md §16](SPEC.md#16-nats-egress)). It follows the daemon's event stream on its own socket connection, and publishes on its own NATS connection, so a slow NATS never delays HTTP or the NATS endpoints:
+Besides asking for one run's status (a `status` endpoint, over HTTP or NATS), decree-go can publish every run event to JetStream, so any service can follow runs as they happen ([SPEC.md §16](SPEC.md#16-nats-egress)). It follows the daemon's event stream on its own socket connection, and publishes on its own NATS connection, so a slow NATS never delays HTTP or the NATS endpoints:
 
 ```yaml
 nats:

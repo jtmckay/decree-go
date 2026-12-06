@@ -164,7 +164,10 @@ func newFixtureHook(t *testing.T, cfg string, opts Options, hook func(*decreetes
 	}
 	srv.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	f := &fixture{srv: srv, stub: stub, sock: sock, client: opts.Socket, proj: c.ProjectDir, path: path, cfg: c}
-	for _, m := range srv.emitMachines() {
+	// Every machine an emit endpoint names, HTTP or NATS: the client
+	// watches them all, and a NATS-only config has no HTTP emit endpoint
+	// to wait on.
+	for _, m := range c.EmitMachines() {
 		if hook != nil {
 			break
 		}

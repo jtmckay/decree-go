@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, or serves files from one machine's state/ folder, read-only.",
+    "description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, answers one run's status, or serves files from one machine's state/ folder, read-only.",
     "title": "decree-go",
     "version": "1"
   },
@@ -865,6 +865,183 @@
         "security": [],
         "summary": "This document"
       }
+    },
+    "/runs/{id}": {
+      "get": {
+        "description": "Runs `decree status {{id}} --format json`, read-only, and answers its output unchanged. Authenticated with its own bearer secret.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "pattern": "^(?:[0-9]{8}T[0-9]{6}\\.[0-9]{6}Z-[0-9a-f]{6})$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunStatus"
+                }
+              }
+            },
+            "description": "The run's status: what `decree status <id> --format json` prints, unchanged (decree's schema/v1/cli/status.schema.json, a run's derived status and its events)."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A parameter outside its pattern."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A missing or wrong bearer secret."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "decree has no such run."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A rate budget is exhausted.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the budget's window ends.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "decree status failed."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The status of run {{id}}"
+      },
+      "head": {
+        "description": "Runs `decree status {{id}} --format json`, read-only, and answers its output unchanged. Authenticated with its own bearer secret.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "pattern": "^(?:[0-9]{8}T[0-9]{6}\\.[0-9]{6}Z-[0-9a-f]{6})$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run's status: what `decree status <id> --format json` prints, unchanged (decree's schema/v1/cli/status.schema.json, a run's derived status and its events)."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A parameter outside its pattern."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A missing or wrong bearer secret."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "decree has no such run."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A rate budget is exhausted.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the budget's window ends.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "decree status failed."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The status of run {{id}}, headers only"
+      }
     }
   },
   "components": {
@@ -1100,6 +1277,10 @@
           "to",
           "event"
         ],
+        "type": "object"
+      },
+      "RunStatus": {
+        "description": "One run's status as `decree status <id> --format json` prints it: decree's schema/v1/cli/status.schema.json, its run form.",
         "type": "object"
       }
     },

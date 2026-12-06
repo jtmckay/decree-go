@@ -194,7 +194,7 @@
     "endpoint": {
       "type": "object",
       "additionalProperties": false,
-      "description": "One endpoint: POST <path> emits a message for one machine (action: emit, the default, with `message`), or replies to a run waiting in a reply state (action: reply, with `reply`); or GET <path> serves files from one machine's state/ folder, read-only (action: read, with `read`). With `nats:` in place of `path`, each message of a JetStream consumer is emitted (with `message`) or, for action: reply, is a reply whose payload is {\"to\", \"event\", \"note\"}.",
+      "description": "One endpoint: POST <path> emits a message for one machine (action: emit, the default, with `message`), or replies to a run waiting in a reply state (action: reply, with `reply`); GET <path> answers one run's status (action: status, with `status`), or serves files from one machine's state/ folder, read-only (action: read, with `read`). With `nats:` in place of `path`, each message of a JetStream consumer is emitted (with `message`) or, for action: reply, is a reply whose payload is {\"to\", \"event\", \"note\"}; and a status or read endpoint answers NATS requests on `nats.subject` alone, {\"id\"} or {\"path\"}.",
       "properties": {
         "path": {
           "type": "string",
@@ -211,11 +211,9 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "stream",
-            "consumer",
             "subject"
           ],
-          "description": "A NATS source in place of `path`: a durable pull consumer of a JetStream stream, created when missing. Messages are fetched only when the machine's credit gate has room, and acked once decree answers an id. No `path`, `secret_env`, `patterns` or `body`: the NATS account's publish permissions are the only guard on who may send to the subject.",
+          "description": "A NATS source in place of `path`. For emit and reply: `stream`, `consumer` and `subject`, a durable pull consumer of a JetStream stream, created when missing; messages are fetched only when the machine's credit gate has room, and acked once decree answers an id. For status and read: `subject` alone, a concrete subject answered by NATS request-reply as an endpoint of the NATS service decree-go, with no stream, consumer or dead letter. No `path`, `secret_env`, `patterns` or `body`: the NATS account's publish permissions are the only guard on who may send to the subject.",
           "properties": {
             "stream": {
               "type": "string",
@@ -230,10 +228,11 @@
             "subject": {
               "type": "string",
               "minLength": 1,
-              "description": "The consumer's filter subject. A reply endpoint's has no wildcard, so each machine's replies have their own subject and publish permission.",
+              "description": "The consumer's filter subject; for status and read, the subject requests are answered on. A reply, status or read endpoint's has no wildcard.",
               "examples": [
                 "orders.*.created",
-                "decree.reply.deploy"
+                "decree.reply.deploy",
+                "decree.runs.get"
               ]
             },
             "dead_letter": {
@@ -247,10 +246,11 @@
           "enum": [
             "emit",
             "reply",
-            "read"
+            "read",
+            "status"
           ],
           "default": "emit",
-          "description": "`emit` (the default) queues a new message through the socket's `emit` (202, or 503 with Retry-After when its queue is full or decree is not reachable), and requires `message`. `reply` replies to a run waiting in a reply state through the socket's `reply`, and requires `reply`. `read` answers GET and HEAD with files from one machine's state/ folder, and requires `read`; it never runs decree. None takes another's key, and `read` takes no `body`."
+          "description": "`emit` (the default) queues a new message through the socket's `emit` (202, or 503 with Retry-After when its queue is full or decree is not reachable), and requires `message`. `reply` replies to a run waiting in a reply state through the socket's `reply`, and requires `reply`. `read` answers GET and HEAD with files from one machine's state/ folder, and requires `read`; it never runs decree. `status` answers GET and HEAD with one run's status, what `decree status <id> --format json` prints, unchanged (404 for an unknown run), and requires `status` over HTTP. None takes another's key, and neither `read` nor `status` takes `body`."
         },
         "secret_env": {
           "$ref": "#/$defs/envName",
@@ -258,7 +258,7 @@
         },
         "patterns": {
           "type": "object",
-          "description": "A Go RE2 regular expression per path parameter, anchored automatically, replacing the default: `[A-Za-z0-9._-]{1,128}` for a parameter a reply endpoint uses in `reply.to` (wait ids contain dots), `[A-Za-z0-9_\\-!]+` for any other. A parameter that does not fully match is a 400, never repaired.",
+          "description": "A Go RE2 regular expression per path parameter, anchored automatically, replacing the default: `[A-Za-z0-9._-]{1,128}` for a parameter a reply endpoint uses in `reply.to` (wait ids contain dots) or a status endpoint in `status.run` (run ids do too), `[A-Za-z0-9_\\-!]+` for any other. A parameter that does not fully match is a 400, never repaired.",
           "propertyNames": {
             "pattern": "^\\w+$"
           },
@@ -389,6 +389,24 @@
               ]
             }
           }
+        },
+        "status": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "run"
+          ],
+          "description": "The run an HTTP status endpoint reports: GET <path> answers what `decree status <run> --format json` prints, unchanged, or 404 when decree has no such run. It needs no daemon. Every path parameter must be used in `run`. Not allowed with another action, nor with `nats`: a NATS status request names its run in its payload, {\"id\": \"<run id>\"}.",
+          "properties": {
+            "run": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The run id, usually a placeholder such as '{{id}}'.",
+              "examples": [
+                "{{id}}"
+              ]
+            }
+          }
         }
       },
       "if": {
@@ -421,12 +439,12 @@
             },
             {
               "required": [
-                "read"
+                "reply"
               ]
             },
             {
               "required": [
-                "reply"
+                "status"
               ]
             }
           ]
@@ -436,11 +454,26 @@
             "properties": {
               "action": {
                 "const": "emit"
+              },
+              "nats": {
+                "required": [
+                  "stream",
+                  "consumer"
+                ]
               }
             },
             "required": [
               "message"
-            ]
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "read"
+                  ]
+                }
+              ]
+            }
           },
           {
             "required": [
@@ -455,12 +488,121 @@
                   "subject": {
                     "pattern": "^[^*>\\s]+$"
                   }
+                },
+                "required": [
+                  "stream",
+                  "consumer"
+                ]
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "message"
+                  ]
+                },
+                {
+                  "required": [
+                    "read"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "const": "status"
+              },
+              "nats": {
+                "properties": {
+                  "subject": {
+                    "pattern": "^[^*>\\s]+$"
+                  }
+                },
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "stream"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "consumer"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "dead_letter"
+                      ]
+                    }
+                  ]
                 }
               }
             },
             "not": {
-              "required": [
-                "message"
+              "anyOf": [
+                {
+                  "required": [
+                    "message"
+                  ]
+                },
+                {
+                  "required": [
+                    "read"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "required": [
+              "action",
+              "read"
+            ],
+            "properties": {
+              "action": {
+                "const": "read"
+              },
+              "nats": {
+                "properties": {
+                  "subject": {
+                    "pattern": "^[^*>\\s]+$"
+                  }
+                },
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "stream"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "consumer"
+                      ]
+                    },
+                    {
+                      "required": [
+                        "dead_letter"
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "message"
+                  ]
+                }
               ]
             }
           }
@@ -491,6 +633,11 @@
                   "required": [
                     "read"
                   ]
+                },
+                {
+                  "required": [
+                    "status"
+                  ]
                 }
               ]
             }
@@ -516,6 +663,11 @@
                   "required": [
                     "read"
                   ]
+                },
+                {
+                  "required": [
+                    "status"
+                  ]
                 }
               ]
             }
@@ -540,6 +692,46 @@
                 {
                   "required": [
                     "reply"
+                  ]
+                },
+                {
+                  "required": [
+                    "body"
+                  ]
+                },
+                {
+                  "required": [
+                    "status"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "required": [
+              "action",
+              "status"
+            ],
+            "properties": {
+              "action": {
+                "const": "status"
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "message"
+                  ]
+                },
+                {
+                  "required": [
+                    "reply"
+                  ]
+                },
+                {
+                  "required": [
+                    "read"
                   ]
                 },
                 {

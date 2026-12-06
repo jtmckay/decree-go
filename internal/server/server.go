@@ -16,6 +16,7 @@ import (
 
 	"github.com/jtmckay/decree-go/internal/config"
 	"github.com/jtmckay/decree-go/internal/decreesock"
+	"github.com/jtmckay/decree-go/internal/runstatus"
 )
 
 // ShutdownTimeout bounds how long in-flight requests may finish after
@@ -42,6 +43,8 @@ type Server struct {
 	// EmitTimeout bounds each emit and reply on decree's socket (SPEC.md
 	// §4 step 7).
 	EmitTimeout time.Duration
+	// StatusTimeout bounds each `decree status` of a status endpoint.
+	StatusTimeout time.Duration
 	// Logger receives the request records and emit failures; the default
 	// logger unless a test replaces it.
 	Logger *slog.Logger
@@ -76,14 +79,15 @@ func newServer(c *config.Config, b *budgets, opts Options) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		mux:         http.NewServeMux(),
-		decree:      bin,
-		projectDir:  c.ProjectDir,
-		maxBody:     c.Limits.MaxBodyBytes,
-		EmitTimeout: DefaultEmitTimeout,
-		Logger:      slog.Default(),
-		budgets:     b,
-		opts:        opts,
+		mux:           http.NewServeMux(),
+		decree:        bin,
+		projectDir:    c.ProjectDir,
+		maxBody:       c.Limits.MaxBodyBytes,
+		EmitTimeout:   DefaultEmitTimeout,
+		StatusTimeout: runstatus.DefaultTimeout,
+		Logger:        slog.Default(),
+		budgets:       b,
+		opts:          opts,
 	}
 	for _, ce := range c.Endpoints {
 		if ce.NATS != nil {
@@ -115,18 +119,6 @@ func newServer(c *config.Config, b *budgets, opts Options) (*Server, error) {
 		sock.Watch(c.EmitMachines())
 	}
 	return s, nil
-}
-
-// emitMachines are the machines the emit endpoints name: the ones whose
-// credits the socket client keeps.
-func (s *Server) emitMachines() []string {
-	var out []string
-	for _, e := range s.endpoints {
-		if e.action == config.ActionEmit {
-			out = append(out, e.machine)
-		}
-	}
-	return out
 }
 
 // Decree is the decree binary, resolved on PATH: the supervised daemon's.

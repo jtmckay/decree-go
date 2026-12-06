@@ -160,8 +160,8 @@ func (v *validator) config() {
 		v.add("", RuleConfig, "limits.max_in_flight: must be positive")
 	}
 	for _, e := range c.Endpoints {
-		if e.Action == ActionRead || e.NATS != nil {
-			continue // neither takes a body: readEndpoint or natsEndpoint reports one
+		if e.Action == ActionRead || e.Action == ActionStatus || e.NATS != nil {
+			continue // none takes a body: readEndpoint, statusEndpoint or natsEndpoint reports one
 		}
 		switch e.Body {
 		case BodyRequired, BodyOptional, BodyNone:
@@ -213,9 +213,13 @@ func (v *validator) paths() {
 const RestParam = "rest"
 
 // Routes are the net/http patterns that serve the endpoint: POST <path>
-// for emit and reply; GET <path> for read, and GET <path>/{rest...} too
-// when the path has no parameters. It assumes the path passed step 1.
+// for emit and reply; GET <path> for status; GET <path> for read, and
+// GET <path>/{rest...} too when the path has no parameters. It assumes
+// the path passed step 1.
 func (e Endpoint) Routes() []string {
+	if e.Action == ActionStatus {
+		return []string{http.MethodGet + " " + e.Path}
+	}
 	if e.Action != ActionRead {
 		return []string{http.MethodPost + " " + e.Path}
 	}
@@ -307,6 +311,10 @@ func register(mux *http.ServeMux, pattern string) (err error) {
 // endpoint uses in reply.to, since wait ids contain dots.
 const WaitIDPattern = `[A-Za-z0-9._-]{1,128}`
 
+// RunIDPattern is the default pattern of a path parameter a status
+// endpoint uses in status.run, since run ids contain dots.
+const RunIDPattern = `[A-Za-z0-9._-]{1,128}`
+
 // eventNameRE is decree's event-name pattern, which a literal reply.event
 // must match.
 var eventNameRE = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$`)
@@ -346,16 +354,65 @@ func (v *validator) endpoint(e Endpoint) {
 		v.replyEndpoint(e, params)
 	case ActionRead:
 		v.readEndpoint(e, params)
+	case ActionStatus:
+		v.statusEndpoint(e, params)
 	case "event":
 		v.add(e.Path, RuleConfig, "action: event is now action: reply, which runs decree reply; use action: reply")
 	default:
-		v.add(e.Path, RuleConfig, "action: %q is not emit, reply or read", e.Action)
+		v.add(e.Path, RuleConfig, "action: %q is not emit, reply, read or status", e.Action)
+	}
+}
+
+// statusEndpoint checks a status endpoint: status.run is set, its
+// placeholders are parameters of the path and every parameter is used.
+// It takes no body, and none of the other actions' keys.
+func (v *validator) statusEndpoint(e Endpoint, params map[string]bool) {
+	v.statusExclusive(e)
+	if e.Body != "" {
+		v.add(e.Path, RuleConfig, "body is not allowed with action: status, which answers GET and HEAD")
+	}
+	if e.Status == nil {
+		v.add(e.Path, RuleConfig, "action: status requires status: { run: '{{id}}' }")
+		return
+	}
+	if e.Status.Run == "" {
+		v.add(e.Path, RuleConfig, "status.run is required with action: status")
+	}
+	used := map[string]bool{}
+	for _, m := range placeholderRE.FindAllStringSubmatch(e.Status.Run, -1) {
+		if !params[m[1]] {
+			v.add(e.Path, RulePlaceholders, "status.run: {{%s}} is not a parameter of the path", m[1])
+		}
+		used[m[1]] = true
+	}
+	for _, name := range PathParams(e.Path) {
+		if !used[name] {
+			v.add(e.Path, RulePlaceholders, "parameter {%s} is not used in status.run", name)
+		}
+	}
+}
+
+// statusExclusive reports the keys of the other actions on a status
+// endpoint.
+func (v *validator) statusExclusive(e Endpoint) {
+	name := e.Name()
+	if e.Message != nil {
+		v.add(name, RuleConfig, "message is not allowed with action: status, which queues nothing")
+	}
+	if e.Reply != nil {
+		v.add(name, RuleConfig, "reply is not allowed with action: status, which replies to nothing")
+	}
+	if e.Read != nil {
+		v.add(name, RuleConfig, "read is not allowed with action: status; serving a machine's state/ is action: read")
 	}
 }
 
 // replyEndpoint checks the shape of a reply endpoint. Which runs are
 // waiting changes over time, so nothing else is checked at startup.
 func (v *validator) replyEndpoint(e Endpoint, params map[string]bool) {
+	if e.Status != nil {
+		v.add(e.Path, RuleConfig, "status is not allowed with action: reply; a run's status is action: status")
+	}
 	if e.Message != nil {
 		v.add(e.Path, RuleConfig, "message is not allowed with action: reply, which sends reply: { to, event }; an endpoint that queues a message is action: emit (the default)")
 	}
@@ -410,6 +467,9 @@ func (v *validator) readEndpoint(e Endpoint, params map[string]bool) {
 	if e.Body != "" {
 		v.add(e.Path, RuleConfig, "body is not allowed with action: read, which answers GET and HEAD")
 	}
+	if e.Status != nil {
+		v.add(e.Path, RuleConfig, "status is not allowed with action: read; a run's status is action: status")
+	}
 	if e.Read == nil {
 		v.add(e.Path, RuleMachine, "action: read requires read: { machine, path }")
 		return
@@ -445,6 +505,9 @@ func (v *validator) readEndpoint(e Endpoint, params map[string]bool) {
 
 // emitEndpoint runs steps 3–5 for an emit endpoint.
 func (v *validator) emitEndpoint(e Endpoint, params map[string]bool) {
+	if e.Status != nil {
+		v.add(e.Path, RuleConfig, "status is not allowed with action: emit; a run's status is action: status")
+	}
 	if e.Reply != nil {
 		v.add(e.Path, RuleConfig, "reply is not allowed with action: emit, which queues message: { machine, params }; an endpoint that replies to a waiting run is action: reply")
 	}

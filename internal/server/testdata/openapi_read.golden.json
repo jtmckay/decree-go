@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, or serves files from one machine's state/ folder, read-only.",
+    "description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, answers one run's status, or serves files from one machine's state/ folder, read-only.",
     "title": "decree-go",
     "version": "1"
   },
@@ -2408,6 +2408,10 @@
           "to",
           "event"
         ],
+        "type": "object"
+      },
+      "RunStatus": {
+        "description": "One run's status as `decree status <id> --format json` prints it: decree's schema/v1/cli/status.schema.json, its run form.",
         "type": "object"
       }
     },

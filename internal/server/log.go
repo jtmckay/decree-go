@@ -90,6 +90,10 @@ func (s *Server) LogRoutes() {
 			s.Logger.Info("route", "method", http.MethodPost, "route", e.route, "action", e.action)
 			continue
 		}
+		if e.action == config.ActionStatus {
+			s.Logger.Info("route", "method", http.MethodGet, "route", e.route, "action", e.action)
+			continue
+		}
 		s.Logger.Info("route", "method", http.MethodPost, "route", e.route, "action", e.action, "machine", e.machine)
 	}
 	for _, p := range s.reserved {

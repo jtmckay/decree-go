@@ -63,6 +63,9 @@ const (
 	ActionReply = "reply"
 	// ActionRead serves files from one machine's state/ folder, read-only.
 	ActionRead = "read"
+	// ActionStatus answers one run's status: what `decree status <id>
+	// --format json` prints, unchanged.
+	ActionStatus = "status"
 )
 
 // Config is a loaded decree-go.yml.
@@ -137,7 +140,8 @@ func (e *NATSEgress) StreamSubject() string {
 }
 
 // NATSSource is where a NATS endpoint takes its messages: a durable pull
-// consumer of a JetStream stream.
+// consumer of a JetStream stream for emit and reply, or, for status and
+// read, plain request-reply on Subject alone.
 type NATSSource struct {
 	Stream string `yaml:"stream"`
 	// Consumer is the durable pull consumer, created when missing.
@@ -216,15 +220,35 @@ type Endpoint struct {
 	Reply *Reply `yaml:"reply"`
 	// Read is what a read endpoint serves; nil when the key is absent.
 	Read *Read `yaml:"read"`
+	// Status is the run a status endpoint reports; nil when the key is
+	// absent. A NATS status endpoint has none: each request names its run.
+	Status *Status `yaml:"status"`
 }
 
 // Name names the endpoint in errors and logs: its path, or
-// nats:<stream>/<consumer> for a NATS endpoint, never its subject.
+// nats:<stream>/<consumer> for a NATS endpoint, never its subject. A
+// NATS request endpoint (status or read), which has neither stream nor
+// consumer, is nats:<subject>: its subject is concrete, and the config's.
 func (e Endpoint) Name() string {
 	if e.NATS != nil {
+		if e.NATS.IsRequest() {
+			return "nats:" + e.NATS.Subject
+		}
 		return "nats:" + e.NATS.Stream + "/" + e.NATS.Consumer
 	}
 	return e.Path
+}
+
+// IsRequest reports whether the source is plain NATS request-reply: a
+// subject without a stream, consumer or dead letter.
+func (s *NATSSource) IsRequest() bool {
+	return s.Stream == "" && s.Consumer == "" && s.DeadLetter == "" && s.Subject != ""
+}
+
+// IsNATSRequest reports whether the endpoint answers NATS requests: a
+// status or read endpoint with a NATS source.
+func (e Endpoint) IsNATSRequest() bool {
+	return e.NATS != nil && (e.Action == ActionStatus || e.Action == ActionRead)
 }
 
 // ParamPattern is the pattern of the path parameter name, unanchored: the
@@ -236,6 +260,9 @@ func (e Endpoint) ParamPattern(name string) string {
 	}
 	if e.Action == ActionReply && e.Reply != nil && placeholderUses(e.Reply.To, name) {
 		return WaitIDPattern
+	}
+	if e.Action == ActionStatus && e.Status != nil && placeholderUses(e.Status.Run, name) {
+		return RunIDPattern
 	}
 	return DefaultParamPattern
 }
@@ -271,6 +298,13 @@ type Read struct {
 	// Path is relative to the state/ folder, "" for the whole folder. It
 	// may hold {{name}} placeholders for path parameters.
 	Path string `yaml:"path"`
+}
+
+// Status is what a status endpoint reports: one run's status.
+type Status struct {
+	// Run is the run id, a string that may hold {{name}} placeholders
+	// for path parameters, such as '{{id}}'.
+	Run string `yaml:"run"`
 }
 
 // StateDir is the state/ folder of a machine in a project.
@@ -492,9 +526,9 @@ func Parse(data []byte) (*Config, error) {
 		if e.Action == "" {
 			e.Action = DefaultAction
 		}
-		// A read endpoint takes no body, nor a NATS endpoint, whose
-		// message data is the body: validation reports one set.
-		if e.Body == "" && e.Action != ActionRead && e.NATS == nil {
+		// A read or status endpoint takes no body, nor a NATS endpoint,
+		// whose message data is the body: validation reports one set.
+		if e.Body == "" && e.Action != ActionRead && e.Action != ActionStatus && e.NATS == nil {
 			e.Body = DefaultBody
 			if e.Action == ActionReply {
 				e.Body = DefaultReplyBody

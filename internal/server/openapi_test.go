@@ -68,6 +68,7 @@ func TestOpenAPIShape(t *testing.T) {
 		{"/comfy/{type}/{name}", "post", map[string]string{"type": "^(?:[a-z0-9-]+)$", "name": "^(?:[A-Za-z0-9_.-]+)$"}, true, "required"},
 		{"/approve/{wait_id}", "post", map[string]string{"wait_id": "^(?:[A-Za-z0-9._-]{1,128})$"}, true, "optional"},
 		{"/leases/by-id/{id}", "get", map[string]string{"id": "^(?:[0-9TZ.-]+-[a-f0-9]{6})$"}, true, ""},
+		{"/runs/{id}", "get", map[string]string{"id": `^(?:[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{6})$`}, true, ""},
 		{"/openapi.json", "get", map[string]string{}, false, ""},
 		{"/healthz", "get", map[string]string{}, false, ""},
 	}

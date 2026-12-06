@@ -48,6 +48,12 @@ func openAPI(c *config.Config) ([]byte, error) {
 			}
 			continue
 		}
+		if e.Action == config.ActionStatus {
+			for method, op := range statusOperations(c, e, params) {
+				add(e.Path, method, op)
+			}
+			continue
+		}
 		var op obj
 		if e.Action == config.ActionReply {
 			op = replyOperation(c, e)
@@ -82,7 +88,7 @@ func openAPI(c *config.Config) ([]byte, error) {
 		Info: obj{
 			"title":       "decree-go",
 			"version":     "1",
-			"description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, or serves files from one machine's state/ folder, read-only.",
+			"description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, answers one run's status, or serves files from one machine's state/ folder, read-only.",
 		},
 		Paths: paths,
 		Components: obj{
@@ -164,6 +170,42 @@ func replyOperation(c *config.Config, e config.Endpoint) obj {
 		op["requestBody"] = textBody(false, fmt.Sprintf("The optional note, passed unchanged, UTF-8 text of at most %d bytes.", c.Limits.MaxBodyBytes))
 	}
 	return op
+}
+
+// statusOperations are the GET and HEAD operations of a status endpoint:
+// one run's status, as `decree status <id> --format json` prints it.
+func statusOperations(c *config.Config, e config.Endpoint, params []any) map[string]obj {
+	run := ""
+	if e.Status != nil {
+		run = e.Status.Run
+	}
+	op := func(head bool) obj {
+		ok := obj{"description": "The run's status: what `decree status <id> --format json` prints, unchanged (decree's schema/v1/cli/status.schema.json, a run's derived status and its events)."}
+		if !head {
+			ok["content"] = obj{"application/json": obj{"schema": ref("RunStatus")}}
+		}
+		o := obj{
+			"summary":     "The status of run " + run,
+			"description": fmt.Sprintf("Runs `decree status %s --format json`, read-only, and answers its output unchanged. Authenticated with %s.", run, secretName(c, e.SecretEnv)),
+			"security":    bearer,
+			"responses": obj{
+				"200": ok,
+				"400": errorResponse("A parameter outside its pattern."),
+				"401": errorResponse("A missing or wrong bearer secret."),
+				"404": errorResponse("decree has no such run."),
+				"429": rateLimited,
+				"500": errorResponse("decree status failed."),
+			},
+		}
+		if head {
+			o["summary"] = "The status of run " + run + ", headers only"
+		}
+		if params != nil {
+			o["parameters"] = params
+		}
+		return o
+	}
+	return map[string]obj{"get": op(false), "head": op(true)}
 }
 
 // idempotencyHeader is an emit endpoint's Idempotency-Key header.
@@ -336,6 +378,10 @@ var schemas = obj{
 			"to":    obj{"type": "string", "description": "The wait id of the run replied to."},
 			"event": obj{"type": "string", "description": "The event sent."},
 		},
+	},
+	"RunStatus": obj{
+		"type":        "object",
+		"description": "One run's status as `decree status <id> --format json` prints it: decree's schema/v1/cli/status.schema.json, its run form.",
 	},
 	"Listing": obj{
 		"type":                 "object",

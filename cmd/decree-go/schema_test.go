@@ -96,6 +96,9 @@ func TestSchemaRejects(t *testing.T) {
 		"nats: { url: 'nats://n:4222', creds_env: NATS_CREDS, tls_ca: ca.pem, name: api }\nendpoints: [{ nats: { stream: S, consumer: c, subject: o }, message: { machine: m } }]\n",
 		"nats: { url: 'nats://n:4222', egress: { project: shop } }\n" + ok,
 		"nats: { url: 'nats://n:4222', egress: { project: acme/shop.eu, subject_prefix: acme.decree, machines: [fulfil, notify] } }\n" + ok,
+		"endpoints: [{ path: '/runs/{id}', action: status, secret_env: R, patterns: { id: '[0-9a-f.TZ-]+' }, status: { run: '{{id}}' } }]\n",
+		natsBlock + "endpoints: [{ nats: { subject: decree.runs.get }, action: status }]\n",
+		natsBlock + "endpoints: [{ nats: { subject: decree.read.leases }, action: read, read: { machine: m, path: status/leases } }]\n",
 	} {
 		if err := s.Validate(yamlInstance(t, src)); err != nil {
 			t.Fatalf("valid config rejected: %v\n%s", err, src)
@@ -157,6 +160,17 @@ func TestSchemaRejects(t *testing.T) {
 		"egress unknown key":       "nats: { url: 'nats://n:1', egress: { project: shop, stream: RUNS } }\n" + ok,
 		"egress wildcard prefix":   "nats: { url: 'nats://n:1', egress: { project: shop, subject_prefix: 'a.*' } }\n" + ok,
 		"egress machine twice":     "nats: { url: 'nats://n:1', egress: { project: shop, machines: [m, m] } }\n" + ok,
+		"status no status":         "endpoints: [{ path: '/runs/{id}', action: status }]\n",
+		"status body":              "endpoints: [{ path: '/runs/{id}', action: status, body: none, status: { run: '{{id}}' } }]\n",
+		"status message":           "endpoints: [{ path: '/runs/{id}', action: status, message: { machine: m }, status: { run: '{{id}}' } }]\n",
+		"emit with status":         "endpoints: [{ path: /a, message: { machine: m }, status: { run: x } }]\n",
+		"status empty run":         "endpoints: [{ path: /a, action: status, status: { run: '' } }]\n",
+		"nats status stream":       natsBlock + "endpoints: [{ action: status, nats: { stream: S, consumer: c, subject: o } }]\n",
+		"nats status wildcard":     natsBlock + "endpoints: [{ action: status, nats: { subject: 'decree.runs.*' } }]\n",
+		"nats status with status":  natsBlock + "endpoints: [{ action: status, nats: { subject: o }, status: { run: x } }]\n",
+		"nats read dead letter":    natsBlock + "endpoints: [{ action: read, nats: { subject: o, dead_letter: d }, read: { machine: m } }]\n",
+		"nats emit no stream":      natsBlock + "endpoints: [{ nats: { subject: o }, message: { machine: m } }]\n",
+		"nats reply no consumer":   natsBlock + "endpoints: [{ action: reply, nats: { stream: S, subject: o } }]\n",
 		"nats wildcard deadletter": natsBlock + "endpoints: [{ nats: { stream: S, consumer: c, subject: o, dead_letter: 'd.*' }, message: { machine: m } }]\n",
 	} {
 		if err := s.Validate(yamlInstance(t, src)); err == nil {

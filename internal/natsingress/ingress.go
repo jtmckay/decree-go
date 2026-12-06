@@ -18,6 +18,7 @@ import (
 
 	"github.com/jtmckay/decree-go/internal/config"
 	"github.com/jtmckay/decree-go/internal/decreesock"
+	"github.com/jtmckay/decree-go/internal/runstatus"
 	"github.com/jtmckay/decree-go/internal/tracectx"
 )
 
@@ -54,6 +55,9 @@ type Ingress struct {
 	// CallTimeout bounds each emit and reply; DefaultCallTimeout unless
 	// set before Apply.
 	CallTimeout time.Duration
+	// StatusTimeout bounds each `decree status` of a NATS status
+	// endpoint; runstatus.DefaultTimeout unless set before Apply.
+	StatusTimeout time.Duration
 
 	nc    *nats.Conn
 	js    jetstream.JetStream
@@ -63,8 +67,11 @@ type Ingress struct {
 	// which take no credit: limits.max_in_flight.
 	maxInFlight int
 
-	mu       sync.Mutex
-	workers  map[string]*worker
+	mu      sync.Mutex
+	workers map[string]*worker
+	// svc is the NATS service of the status and read endpoints, nil
+	// while none is configured.
+	svc      *service
 	stopped  bool
 	stopping sync.WaitGroup
 
@@ -90,14 +97,15 @@ func New(c *config.Config, sock *decreesock.Client, logger *slog.Logger) (*Ingre
 		return nil, fmt.Errorf("jetstream: %w", err)
 	}
 	return &Ingress{
-		Logger:      logger,
-		CallTimeout: DefaultCallTimeout,
-		nc:          nc,
-		js:          js,
-		sock:        sock,
-		state:       st,
-		maxInFlight: c.Limits.MaxInFlight,
-		workers:     map[string]*worker{},
+		Logger:        logger,
+		CallTimeout:   DefaultCallTimeout,
+		StatusTimeout: runstatus.DefaultTimeout,
+		nc:            nc,
+		js:            js,
+		sock:          sock,
+		state:         st,
+		maxInFlight:   c.Limits.MaxInFlight,
+		workers:       map[string]*worker{},
 	}, nil
 }
 
@@ -110,9 +118,10 @@ func (in *Ingress) State() (connected bool, since time.Time) {
 }
 
 // Apply runs the NATS endpoints of c, a validated config: it starts a
-// consumer for each added endpoint, stops each removed one, and gives the
-// others their changed params and patterns. An endpoint whose source or
-// action changed is stopped and started again.
+// consumer for each added emit or reply endpoint, stops each removed one,
+// and gives the others their changed params and patterns. An endpoint
+// whose source or action changed is stopped and started again. The status
+// and read endpoints are one NATS service, whose endpoints follow too.
 func (in *Ingress) Apply(c *config.Config) error {
 	next, err := specs(c)
 	if err != nil {
@@ -125,6 +134,9 @@ func (in *Ingress) Apply(c *config.Config) error {
 	}
 	if c.Limits.MaxInFlight > 0 {
 		in.maxInFlight = c.Limits.MaxInFlight
+	}
+	if err := in.applyService(c); err != nil {
+		return err
 	}
 	for key, w := range in.workers {
 		s, ok := next[key]
@@ -163,6 +175,7 @@ func (in *Ingress) Stop(ctx context.Context) {
 		workers = append(workers, w)
 	}
 	in.workers = map[string]*worker{}
+	in.stopService()
 	in.mu.Unlock()
 	for _, w := range workers {
 		w.stopFetching()

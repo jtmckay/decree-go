@@ -190,6 +190,13 @@ func (v *validator) natsEndpoint(e Endpoint, seen map[string]bool) {
 	if e.Body != "" {
 		v.add(name, RuleNATS, "body is not allowed with nats: the message's data is the body")
 	}
+	if e.Action == ActionStatus || e.Action == ActionRead {
+		v.natsRequest(e, seen)
+		return
+	}
+	if e.Status != nil {
+		v.add(name, RuleConfig, "status is not allowed with action: %s", e.Action)
+	}
 	for _, f := range []struct{ key, value string }{{"nats.stream", src.Stream}, {"nats.consumer", src.Consumer}} {
 		switch {
 		case f.value == "":
@@ -240,12 +247,68 @@ func (v *validator) natsEndpoint(e Endpoint, seen map[string]bool) {
 		if e.Read != nil {
 			v.add(name, RuleConfig, "read is not allowed with action: reply")
 		}
-	case ActionRead:
-		v.add(name, RuleNATS, "action: read is not allowed with nats: a NATS endpoint emits or replies")
 	case "event":
 		v.add(name, RuleConfig, "action: event is now action: reply; use action: reply")
 	default:
-		v.add(name, RuleConfig, "action: %q is not emit or reply", e.Action)
+		v.add(name, RuleConfig, "action: %q is not emit, reply, read or status", e.Action)
+	}
+}
+
+// natsRequest checks a status or read endpoint with a NATS source: plain
+// request-reply on a concrete subject, with no stream or consumer
+// (SPEC.md §15, Requests).
+func (v *validator) natsRequest(e Endpoint, seen map[string]bool) {
+	name, src := e.Name(), e.NATS
+	if src.Stream != "" || src.Consumer != "" {
+		v.add(name, RuleNATS, "nats.stream and nats.consumer are not allowed with action: %s, which answers requests on nats.subject alone", e.Action)
+	}
+	if src.DeadLetter != "" {
+		v.add(name, RuleNATS, "nats.dead_letter is not allowed with action: %s, which answers each request", e.Action)
+	}
+	if p := subjectProblem(src.Subject, true); p != "" {
+		v.add(name, RuleNATS, "nats.subject %s", p)
+	}
+	if src.Subject != "" {
+		key := "subject\x00" + src.Subject
+		if seen[key] {
+			v.add(name, RuleNATS, "duplicate subject: another endpoint answers requests on it")
+		}
+		seen[key] = true
+	}
+	switch e.Action {
+	case ActionStatus:
+		v.statusExclusive(e)
+		if e.Status != nil {
+			v.add(name, RuleNATS, "status is not allowed with nats: each request's payload is { \"id\": \"<run id>\" }")
+		}
+	case ActionRead:
+		if e.Message != nil {
+			v.add(name, RuleConfig, "message is not allowed with action: read, which serves files and queues nothing")
+		}
+		if e.Reply != nil {
+			v.add(name, RuleConfig, "reply is not allowed with action: read, which serves files and replies to nothing")
+		}
+		if e.Status != nil {
+			v.add(name, RuleConfig, "status is not allowed with action: read; a run's status is action: status")
+		}
+		if e.Read == nil {
+			v.add(name, RuleMachine, "action: read requires read: { machine, path }")
+			return
+		}
+		if p := e.Read.Path; p != "" {
+			if strings.HasPrefix(p, "/") {
+				v.add(name, RuleConfig, "read.path %q must be relative to the machine's state/ folder", p)
+			}
+			if placeholderRE.MatchString(p) {
+				v.add(name, RulePlaceholders, "read.path: a NATS endpoint has no path parameters; each request's payload names { \"path\" } below read.path")
+			}
+			for _, seg := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
+				if !ValidSegment(placeholderRE.ReplaceAllString(seg, "x")) {
+					v.add(name, RuleConfig, "read.path segment %q must match %s and not start with a dot", seg, segmentRE)
+				}
+			}
+		}
+		v.machine(name, "read.machine", e.Read.Machine)
 	}
 }
 

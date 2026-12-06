@@ -1,6 +1,6 @@
 // Package decreetest provides test doubles of decree 0.6.3 (SPEC.md §12):
 // a stub `decree` executable, a shell script in a temp directory that
-// answers --version, check and daemon, records every call and answers from
+// answers --version, check, daemon and status <id> --format json, records every call and answers from
 // files that a test can change at any time; and a stub of the daemon's
 // socket (ServeSocket), which every emit and reply goes through.
 package decreetest
@@ -68,6 +68,29 @@ daemon)
 		sleep 0.05
 		n=$((n + 1))
 	done
+	;;
+status)
+	shift
+	id=""
+	prev=""
+	for a in "$@"; do
+		case "$a" in
+		--format|--) ;;
+		json) [ "$prev" = --format ] || id="$a" ;;
+		*) id="$a" ;;
+		esac
+		prev="$a"
+	done
+	if [ -e "$d/status.fail" ]; then
+		cat "$d/status.fail" >&2
+		exit 2
+	fi
+	if [ -n "$id" ] && [ -f "$d/status/$id.json" ]; then
+		cat "$d/status/$id.json"
+		exit 0
+	fi
+	echo "error: no run $id in .decree/runs/" >&2
+	exit 1
 	;;
 esac
 echo "error: the stub does not implement $1" >&2
@@ -189,6 +212,31 @@ func (s *Stub) DaemonEvents(t testing.TB, kind string) []Event {
 func (s *Stub) SetVersion(t testing.TB, out string) {
 	t.Helper()
 	s.write(t, "version", out+"\n")
+}
+
+// SetStatus makes `decree status <id> --format json` print out, as for
+// a run that exists. Any other id is unknown: decree's error on stderr,
+// nothing on stdout, exit code 1.
+func (s *Stub) SetStatus(t testing.TB, id, out string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(s.Dir, "status"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.write(t, filepath.Join("status", id+".json"), out)
+}
+
+// FailStatus makes every `decree status` print msg on stderr and exit 2,
+// as a failure other than an unknown run does; "" undoes it.
+func (s *Stub) FailStatus(t testing.TB, msg string) {
+	t.Helper()
+	p := filepath.Join(s.Dir, "status.fail")
+	if msg == "" {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return
+	}
+	s.write(t, "status.fail", msg+"\n")
 }
 
 // SetCheck sets what `decree check` prints on stdout and its exit code.
