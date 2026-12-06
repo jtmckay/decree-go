@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
 // logBuffer collects log output; it is safe for concurrent use.
@@ -76,8 +78,8 @@ func TestRequestLogRecords(t *testing.T) {
 		message bool
 		trace   string
 	}{
-		{req{path: "/notify/backup", bearer: secret, body: "x", header: http.Header{"Traceparent": {tp}}}, "/notify/{title}", 201, true, "4bf92f3577b34da6a3ce929d0e0e4736"},
-		{req{path: "/notify/backup/", bearer: secret, body: "x", header: http.Header{"Traceparent": {"garbage"}}}, "/notify/{title}", 201, true, ""},
+		{req{path: "/notify/backup", bearer: secret, body: "x", header: http.Header{"Traceparent": {tp}}}, "/notify/{title}", 202, true, "4bf92f3577b34da6a3ce929d0e0e4736"},
+		{req{path: "/notify/backup/", bearer: secret, body: "x", header: http.Header{"Traceparent": {"garbage"}}}, "/notify/{title}", 202, true, ""},
 		{req{path: "/comfy/a/b", bearer: secret, body: "x"}, "/comfy/{type}/{name}", 401, false, ""},
 		{req{method: "GET", path: "/notify/backup", bearer: secret}, "/notify/{title}", 405, false, ""},
 		{req{path: "/nope", bearer: secret, body: "x"}, "", 404, false, ""},
@@ -103,7 +105,7 @@ func TestRequestLogRecords(t *testing.T) {
 			t.Errorf("%s: no duration_ms in %v", c.r.path, m)
 		}
 		id, hasID := m["message_id"].(string)
-		if hasID != c.message || (hasID && !strings.HasPrefix(id, "20261005T043125Z-")) {
+		if hasID != c.message || (hasID && !strings.HasPrefix(id, "20261206T")) {
 			t.Errorf("%s: message_id %q, want one: %v", c.r.path, id, c.message)
 		}
 		if got, _ := m["trace_id"].(string); got != c.trace {
@@ -139,7 +141,7 @@ func TestLogsHoldNoSecretsBodiesOrParameters(t *testing.T) {
 	} {
 		f.do(t, r)
 	}
-	f.stub.SetEmit(t, 1, "error: rejected\n")
+	f.sock.Fail("emit", &decreetest.RPCError{Code: -32602, Message: "Invalid params", Data: "rejected"})
 	f.do(t, req{path: "/notify/" + param, bearer: secret, body: body})
 
 	out := logs.String()

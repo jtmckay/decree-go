@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -132,6 +134,9 @@ func (v *validator) config() {
 	if c.Daemon.Interval <= 0 {
 		v.add("", RuleConfig, "daemon.interval: must be positive")
 	}
+	if c.Daemon.Grace < 0 {
+		v.add("", RuleConfig, "daemon.grace: must not be negative")
+	}
 	if c.Limits.MaxBodyBytes <= 0 {
 		v.add("", RuleConfig, "limits.max_body_bytes: must be positive")
 	}
@@ -143,6 +148,9 @@ func (v *validator) config() {
 	}
 	if c.Limits.RateFailMax <= 0 {
 		v.add("", RuleConfig, "limits.rate_fail_max: must be positive")
+	}
+	if c.Limits.MaxInFlight <= 0 {
+		v.add("", RuleConfig, "limits.max_in_flight: must be positive")
 	}
 	for _, e := range c.Endpoints {
 		if e.Action == ActionRead {
@@ -478,12 +486,12 @@ func (v *validator) emitEndpoint(e Endpoint, params map[string]bool) {
 			continue // reported in step 3
 		}
 		if p.Value.Tag == "!!str" && placeholderRE.MatchString(p.Value.Value) {
-			if spec.Type != "string" {
-				v.add(e.Path, RuleParams, "params.%s: a value with a placeholder requires string data, and %s is %s", p.Key, p.Key, spec.Type)
-			}
+			// Converted to the data's type per request (SPEC.md §4 step 6);
+			// a value that does not convert is a 400.
 			continue
 		}
-		if got := scalarType(p.Value); got != spec.Type {
+		got := scalarType(p.Value)
+		if got != spec.Type && !(spec.Type == "number" && (got == "int" || got == "float")) {
 			v.add(e.Path, RuleParams, "params.%s: %s is %s, the value is %s", p.Key, p.Key, spec.Type, got)
 		}
 	}
@@ -547,6 +555,20 @@ func loadMachine(projectDir, name string) *machineData {
 		return &machineData{rule: RuleParams, err: fmt.Sprintf("machine %s: cannot read its data: %v", name, err)}
 	}
 	return &machineData{Data: doc.Data}
+}
+
+// MachineTypes returns the type of each entry of a machine's data, as its
+// machine.yml in the project gives it: string, int, number or bool.
+func MachineTypes(projectDir, machine string) (map[string]string, error) {
+	md := loadMachine(projectDir, machine)
+	if md.err != "" {
+		return nil, errors.New(md.err)
+	}
+	out := make(map[string]string, len(md.Data))
+	for k, d := range md.Data {
+		out[k] = d.Type
+	}
+	return out, nil
 }
 
 // scalarType names the decree type of a YAML scalar.
@@ -626,6 +648,37 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
+// ConvertParam is a param's text as the JSON value of typ, the type the
+// machine's data gives it, as `decree emit --param` converts it: an int
+// parses as a 64-bit decimal, a number as an int or else a finite float, a
+// bool as true or false; a string, or a param the machine does not type,
+// stays a string. ok is false when text does not convert.
+func ConvertParam(typ, text string) (v any, ok bool) {
+	switch typ {
+	case "int":
+		i, err := strconv.ParseInt(text, 10, 64)
+		return i, err == nil
+	case "number":
+		if i, err := strconv.ParseInt(text, 10, 64); err == nil {
+			return i, true
+		}
+		f, err := strconv.ParseFloat(text, 64)
+		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+			return nil, false
+		}
+		return f, true
+	case "bool":
+		switch text {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
+		return nil, false
+	}
+	return text, true
+}
+
 // Substitute replaces each {{name}} placeholder in s with values[name], in
 // one pass: a substituted value is never expanded again.
 func Substitute(s string, values map[string]string) string {
@@ -635,8 +688,10 @@ func Substitute(s string, values map[string]string) string {
 }
 
 // ParamText is the text of a validated `params` value as decree's
-// `--param <key>=<value>` takes it: a string as written, an int in decimal
-// and a bool as true or false. template is whether it holds placeholders.
+// `--param <key>=<value>` takes it: a string as written, an int in
+// decimal, a float as Go's shortest form and a bool as true or false.
+// template is whether it holds placeholders. ConvertParam turns it into
+// the value of its data's type.
 func ParamText(n *yaml.Node) (text string, template bool, err error) {
 	if n.Kind != yaml.ScalarNode {
 		return "", false, fmt.Errorf("not a scalar")
@@ -656,6 +711,12 @@ func ParamText(n *yaml.Node) (text string, template bool, err error) {
 			return "", false, err
 		}
 		return strconv.FormatBool(b), false, nil
+	case "!!float":
+		var f float64
+		if err := n.Decode(&f); err != nil {
+			return "", false, err
+		}
+		return strconv.FormatFloat(f, 'g', -1, 64), false, nil
 	}
-	return "", false, fmt.Errorf("a %s value is not a string, int or bool", scalarType(n))
+	return "", false, fmt.Errorf("a %s value is not a string, int, number or bool", scalarType(n))
 }

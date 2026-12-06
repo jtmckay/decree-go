@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/jtmckay/decree-go/main/decree-go.schema.json",
   "title": "decree-go.yml",
-  "description": "The config of decree-go, the HTTP front door of a decree 0.6 project (SPEC.md §3). Every key is optional except `endpoints`, each endpoint's `path`, an emit endpoint's `message.machine`, a reply endpoint's `reply.to` and `reply.event`, a read endpoint's `read.machine`, and a resolvable secret. This schema checks the shape; `decree-go -check` checks the rest: that paths do not conflict, patterns compile, placeholders are path parameters, machines and their data exist, secrets are set, and decree runs. GET /openapi.json is switched by the environment variable DECREE_GO_OPENAPI, not by this file.",
+  "description": "The config of decree-go, the HTTP front door of a decree 0.6.3 project (SPEC.md §3). Every key is optional except `endpoints`, each endpoint's `path`, an emit endpoint's `message.machine`, a reply endpoint's `reply.to` and `reply.event`, a read endpoint's `read.machine`, and a resolvable secret. This schema checks the shape; `decree-go -check` checks the rest: that paths do not conflict, patterns compile, placeholders are path parameters, machines and their data exist, secrets are set, and decree runs. GET /openapi.json is switched by the environment variable DECREE_GO_OPENAPI, not by this file.",
   "type": "object",
   "additionalProperties": false,
   "required": ["endpoints"],
@@ -27,7 +27,7 @@
       "type": "string",
       "minLength": 1,
       "default": "decree",
-      "description": "The decree binary (0.6.0 or newer): a name on PATH or a path."
+      "description": "The decree binary (0.6.3 or newer), which -check runs and decree-go supervises as the daemon: a name on PATH or a path. Requests never run it: they go through the daemon's socket, .decree/daemon.sock."
     },
     "daemon": {
       "type": "object",
@@ -43,13 +43,18 @@
           "$ref": "#/$defs/duration",
           "default": "2s",
           "description": "Passed to the daemon as --interval: how often it processes the project."
+        },
+        "grace": {
+          "$ref": "#/$defs/duration",
+          "default": "10s",
+          "description": "The start-up grace period of /healthz: until it ends, not yet being connected to decree's socket (.decree/daemon.sock) is healthy, so a daemon started beside decree-go can come up first. 0s has none. Takes effect on restart."
         }
       }
     },
     "limits": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The request body cap and the two global rate budgets (SPEC.md §6).",
+      "description": "The request body cap, the two global rate budgets (SPEC.md §6), and the emits in flight for a machine without a queue bound (§4).",
       "properties": {
         "max_body_bytes": {
           "type": "integer",
@@ -73,13 +78,19 @@
           "minimum": 1,
           "default": 10,
           "description": "Rejected requests per window (bad auth, unknown path, wrong method). When spent, they get 429; authenticated requests are unaffected."
+        },
+        "max_in_flight": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 64,
+          "description": "Emits in flight at once for a machine without a queue bound (its credits are null). A machine with a queue bound takes as many as its credits allow. Every front door draws from the same count."
         }
       }
     },
     "endpoints": {
       "type": "array",
       "minItems": 1,
-      "description": "The endpoints: each turns an authenticated POST into a decree message, written by `decree emit` (action: emit), or into a reply to a run waiting in a reply state, sent by `decree reply` (action: reply); or serves an authenticated GET from one machine's state/ folder, read-only (action: read).",
+      "description": "The endpoints: each turns an authenticated POST into a decree message, sent to the daemon's socket as `emit` (action: emit), or into a reply to a run waiting in a reply state, sent as the socket's `reply` (action: reply); or serves an authenticated GET from one machine's state/ folder, read-only (action: read).",
       "items": { "$ref": "#/$defs/endpoint" }
     }
   },
@@ -127,7 +138,7 @@
         "action": {
           "enum": ["emit", "reply", "read"],
           "default": "emit",
-          "description": "`emit` (the default) queues a new message with `decree emit`, and requires `message`. `reply` replies to a run waiting in a reply state with `decree reply`, and requires `reply`. `read` answers GET and HEAD with files from one machine's state/ folder, and requires `read`; it never runs decree. None takes another's key, and `read` takes no `body`."
+          "description": "`emit` (the default) queues a new message through the socket's `emit` (202, or 503 with Retry-After when its queue is full or decree is not reachable), and requires `message`. `reply` replies to a run waiting in a reply state through the socket's `reply`, and requires `reply`. `read` answers GET and HEAD with files from one machine's state/ folder, and requires `read`; it never runs decree. None takes another's key, and `read` takes no `body`."
         },
         "secret_env": {
           "$ref": "#/$defs/envName",
@@ -141,7 +152,7 @@
         },
         "body": {
           "enum": ["required", "optional", "none"],
-          "description": "`required` (the default for emit): a blank body is a 400. `optional` (the default for reply): an empty body is allowed. `none`: any body is a 400. An emit endpoint's body reaches decree on stdin, as the message body; a reply endpoint's is the note, passed unchanged as `-m=<body>`."
+          "description": "`required` (the default for emit): a blank body is a 400. `optional` (the default for reply): an empty body is allowed. `none`: any body is a 400. A body must be UTF-8. An emit endpoint's body reaches decree as the message body, never read as frontmatter; a reply endpoint's is the note, passed unchanged."
         },
         "message": {
           "type": "object",
@@ -156,7 +167,7 @@
             },
             "params": {
               "type": "object",
-              "description": "Values for the machine's `data`, passed to `decree emit` as --param in the order listed. Each key must be in the machine's data and each literal match its type. A string may hold `{{name}}` placeholders for path parameters, which require string data; every path parameter must be used.",
+              "description": "Values for the machine's `data`, sent as the socket's emit params, each converted to the type the data gives it. Each key must be in the machine's data and each literal match its type. A string may hold `{{name}}` placeholders for path parameters, for data of any type: each request converts the substituted value, and one that does not convert is a 400 naming the param. Every path parameter must be used.",
               "additionalProperties": {
                 "type": ["string", "integer", "boolean"]
               }
@@ -167,7 +178,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["to", "event"],
-          "description": "The reply a reply endpoint sends: `decree reply <to> <event> [-m=<note>] --format json`, with the body as the note. Not allowed with action: emit. Every path parameter must be used in `to` or `event`.",
+          "description": "The reply a reply endpoint sends through the socket's `reply`: `to`, `event`, and the body as the note. Not allowed with action: emit. Every path parameter must be used in `to` or `event`.",
           "properties": {
             "to": {
               "type": "string",

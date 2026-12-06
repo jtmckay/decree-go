@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/decreesock"
 	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
@@ -75,11 +78,15 @@ states:
 `
 )
 
-// fixture is a temp project served by a Server, with a stub decree.
+// fixture is a temp project served by a Server, with a stub decree and a
+// stub of its daemon's socket, to which the Server's client is connected.
 type fixture struct {
 	srv  *Server
 	stub *decreetest.Stub
-	proj string
+	sock *decreetest.Socket
+	// client is the Server's socket client.
+	client *decreesock.Client
+	proj   string
 	// path is the config file, and cfg the config loaded from it.
 	path string
 	cfg  *config.Config
@@ -137,11 +144,68 @@ func newFixtureWith(t *testing.T, cfg string, opts Options) *fixture {
 	if errs := config.Validate(c, config.Options{}); errs != nil {
 		t.Fatalf("config invalid:\n%v", errs)
 	}
+	sock := decreetest.ServeSocket(t, c.ProjectDir)
+	if opts.Socket == nil {
+		opts.Socket = startClient(t, sock.Path)
+	}
 	srv, err := New(c, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &fixture{srv: srv, stub: stub, proj: c.ProjectDir, path: path, cfg: c}
+	srv.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	f := &fixture{srv: srv, stub: stub, sock: sock, client: opts.Socket, proj: c.ProjectDir, path: path, cfg: c}
+	for _, m := range srv.emitMachines() {
+		waitFor(t, "the credits of "+m, func() bool { _, _, ok := f.client.Available(m); return ok })
+	}
+	return f
+}
+
+// startClient runs a socket client of path until the test ends.
+func startClient(t *testing.T, path string) *decreesock.Client {
+	t.Helper()
+	cl := decreesock.New(path)
+	cl.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); cl.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return cl
+}
+
+// sockEmit is one emit the socket received.
+type sockEmit struct {
+	Machine        string          `json:"machine"`
+	Params         map[string]any  `json:"params"`
+	Body           string          `json:"body"`
+	IdempotencyKey string          `json:"idempotency_key"`
+	Traceparent    string          `json:"traceparent"`
+	Tracestate     string          `json:"tracestate"`
+	Raw            json.RawMessage `json:"-"`
+}
+
+// emits returns the emits decree's socket received, in order.
+func (f *fixture) emits(t *testing.T) []sockEmit {
+	t.Helper()
+	var out []sockEmit
+	for _, r := range f.sock.Requests("emit") {
+		var e sockEmit
+		r.Decode(t, &e)
+		e.Raw = r.Params
+		out = append(out, e)
+	}
+	return out
+}
+
+// replies returns the replies decree's socket received, in order.
+func (f *fixture) replies(t *testing.T) []decreesock.ReplyParams {
+	t.Helper()
+	var out []decreesock.ReplyParams
+	for _, r := range f.sock.Requests("reply") {
+		var p decreesock.ReplyParams
+		r.Decode(t, &p)
+		out = append(out, p)
+	}
+	return out
 }
 
 type req struct {
@@ -185,43 +249,51 @@ func errorBody(t *testing.T, rec *httptest.ResponseRecorder) string {
 	return msg
 }
 
-// TestAcceptanceNotifyBackup is the first acceptance criterion of 02.
-func TestAcceptanceNotifyBackup(t *testing.T) {
-	f := newFixture(t, exampleConfig(t))
-	rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "disk 3 is full"})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status %d, body %s; want 201", rec.Code, rec.Body)
-	}
-	emits := f.stub.Emits(t)
-	if len(emits) != 1 {
-		t.Fatalf("%d emits, want 1", len(emits))
-	}
-	e := emits[0]
-	want := "emit --machine notify --param title=backup --param priority=high --format json"
-	if got := strings.Join(e.Args, " "); got != want {
-		t.Errorf("argv %q, want %q", got, want)
-	}
-	if e.Dir != f.proj {
-		t.Errorf("cwd %q, want the project %q", e.Dir, f.proj)
-	}
-	if want := "---\n---\ndisk 3 is full\n"; string(e.Stdin) != want {
-		t.Errorf("stdin %q, want %q", e.Stdin, want)
+// accepted checks that rec is a 202 and returns its body.
+func accepted(t *testing.T, rec *httptest.ResponseRecorder) map[string]string {
+	t.Helper()
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status %d, body %s; want 202", rec.Code, rec.Body)
 	}
 	var got map[string]string
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	id := got["id"]
-	if !strings.HasPrefix(id, "20261005T043125Z-") || got["path"] != ".decree/inbox/"+id+".md" || got["machine"] != "notify" || len(got) != 3 {
-		t.Errorf("body %v, want the stub's id and path and machine notify", got)
+	return got
+}
+
+// TestAcceptanceNotifyBackup: an authenticated POST is a 202 with the id
+// decree's socket answered and the machine, and no decree process ran.
+func TestAcceptanceNotifyBackup(t *testing.T) {
+	f := newFixture(t, exampleConfig(t))
+	rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "disk 3 is full"})
+	got := accepted(t, rec)
+	emits := f.emits(t)
+	if len(emits) != 1 {
+		t.Fatalf("%d emits, want 1", len(emits))
+	}
+	e := emits[0]
+	if e.Machine != "notify" || e.Params["title"] != "backup" || e.Params["priority"] != "high" || len(e.Params) != 2 {
+		t.Errorf("emit %s", e.Raw)
+	}
+	if e.Body != "disk 3 is full\n" {
+		t.Errorf("body %q", e.Body)
+	}
+	var answer struct{ ID string }
+	json.Unmarshal(f.sock.Requests("emit")[0].Answer, &answer)
+	if got["id"] != answer.ID || got["machine"] != "notify" || len(got) != 2 {
+		t.Errorf("body %v, want the socket's id %s and machine notify", got, answer.ID)
 	}
 	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type = %q", ct)
 	}
+	if calls := f.stub.Calls(t); len(calls) != 2 {
+		t.Errorf("decree calls %q, want only validation's --version and check", calls)
+	}
 }
 
-// TestGoldenEmits records the exact argv and stdin of `decree emit` for
-// each endpoint of the example config, in testdata/emit.golden.
+// TestGoldenEmits records the exact emit params decree's socket receives
+// for each endpoint of the example config, in testdata/emit.golden.
 func TestGoldenEmits(t *testing.T) {
 	f := newFixture(t, exampleConfig(t))
 	cases := []req{
@@ -229,19 +301,12 @@ func TestGoldenEmits(t *testing.T) {
 		{path: "/notify/backup", bearer: secret, body: "disk 3 is full"},
 		{path: "/notify/disk%203.full_x-y", bearer: secret, body: "two\nlines\n"},
 		{path: "/comfy/txt2img/cat_01.png", bearer: comfySecret, body: `{"prompt": "a cat"}`},
+		{path: "/notify/keyed", bearer: secret, body: "---\nmachine: other\n---\n", header: http.Header{"Idempotency-Key": {"k1"}}},
 	}
 	var out strings.Builder
 	for i, c := range cases {
-		rec := f.do(t, c)
-		if rec.Code != http.StatusCreated {
-			t.Fatalf("%s: status %d, body %s", c.path, rec.Code, rec.Body)
-		}
-		e := f.stub.Emits(t)[i]
-		fmt.Fprintf(&out, "POST %s\n", c.path)
-		for _, a := range e.Args {
-			fmt.Fprintf(&out, "  argv %q\n", a)
-		}
-		fmt.Fprintf(&out, "  stdin %q\n\n", e.Stdin)
+		accepted(t, f.do(t, c))
+		fmt.Fprintf(&out, "POST %s\n  %s\n\n", c.path, f.emits(t)[i].Raw)
 	}
 	golden(t, "emit.golden", out.String())
 }
@@ -261,6 +326,8 @@ func golden(t *testing.T, name, got string) {
 	}
 }
 
+// TestParamTypes: each param reaches decree as a JSON value of its data's
+// type.
 func TestParamTypes(t *testing.T) {
 	f := newFixture(t, `project: .
 endpoints:
@@ -274,17 +341,50 @@ endpoints:
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("braces in the default pattern: status %d, want 400", rec.Code)
 	}
-	rec = f.do(t, req{path: "/flags/x!", bearer: secret})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status %d, body %s", rec.Code, rec.Body)
+	accepted(t, f.do(t, req{path: "/flags/x!", bearer: secret}))
+	e := f.emits(t)[0]
+	if want := `{"machine":"flags","params":{"count":16,"loud":true,"note":"n=x!;x!"},"body":""}`; string(e.Raw) != want {
+		t.Errorf("emit %s, want %s", e.Raw, want)
 	}
-	e := f.stub.Emits(t)[0]
-	want := "emit --machine flags --param count=16 --param loud=true --param note=n=x!;x! --format json"
-	if got := strings.Join(e.Args, " "); got != want {
-		t.Errorf("argv %q, want %q", got, want)
+}
+
+// TestTypedPlaceholder is the acceptance criterion: rounds=2 reaches
+// decree as the integer 2, for the endpoint's machine, with a body that
+// looks like frontmatter unchanged; rounds=two is a 400 naming rounds,
+// and nothing reaches decree.
+func TestTypedPlaceholder(t *testing.T) {
+	f := newFixture(t, `project: .
+endpoints:
+  - path: /flags/{rounds}
+    message:
+      machine: flags
+      params: { count: '{{rounds}}' }
+  - path: /loud/{v}
+    message:
+      machine: flags
+      params: { loud: '{{v}}' }
+`)
+	body := "---\nmachine: other\n---\nthe body\n"
+	accepted(t, f.do(t, req{path: "/flags/2", bearer: secret, body: body}))
+	emits := f.emits(t)
+	if len(emits) != 1 {
+		t.Fatalf("%d emits", len(emits))
 	}
-	if string(e.Stdin) != emptyFrontmatter {
-		t.Errorf("stdin %q, want only the empty frontmatter", e.Stdin)
+	if want := `{"machine":"flags","params":{"count":2},"body":"---\nmachine: other\n---\nthe body\n"}`; string(emits[0].Raw) != want {
+		t.Errorf("emit %s, want %s", emits[0].Raw, want)
+	}
+	for _, p := range []string{"/flags/two", "/flags/2x", "/loud/yes"} {
+		rec := f.do(t, req{path: p, bearer: secret, body: body})
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status %d, want 400", p, rec.Code)
+		}
+		msg := errorBody(t, rec)
+		if !strings.Contains(msg, "param count") && !strings.Contains(msg, "param loud") {
+			t.Errorf("%s: error %q does not name the param", p, msg)
+		}
+	}
+	if n := len(f.emits(t)); n != 1 {
+		t.Errorf("%d emits, want only the first", n)
 	}
 }
 
@@ -328,13 +428,14 @@ func TestStatuses(t *testing.T) {
 		{"body required, empty", req{path: "/notify/backup", bearer: secret}, 400, "", false},
 		{"body required, blank", req{path: "/notify/backup", bearer: secret, body: " \n\t"}, 400, "", false},
 		{"body none, given", req{path: "/quiet", bearer: secret, body: "x"}, 400, "", false},
+		{"body not UTF-8", req{path: "/notify/backup", bearer: secret, body: "a\xffb"}, 400, "", false},
 		{"body too large", req{path: "/notify/backup", bearer: secret, body: strings.Repeat("x", 17)}, 413, "", false},
-		{"body at the cap", req{path: "/notify/backup", bearer: secret, body: strings.Repeat("x", 16)}, 201, "", true},
-		{"body none", req{path: "/quiet", bearer: secret}, 201, "", true},
-		{"body optional", req{path: "/maybe", bearer: secret}, 201, "", true},
-		{"one trailing slash", req{path: "/notify/backup/", bearer: secret, body: "x"}, 201, "", true},
-		{"lower-case scheme", req{path: "/notify/backup", body: "x", header: http.Header{"Authorization": {"bearer " + secret}}}, 201, "", true},
-		{"parameter at the limit", req{path: "/comfy/a/" + long[1:], bearer: comfySecret, body: "x"}, 201, "", true},
+		{"body at the cap", req{path: "/notify/backup", bearer: secret, body: strings.Repeat("x", 16)}, 202, "", true},
+		{"body none", req{path: "/quiet", bearer: secret}, 202, "", true},
+		{"body optional", req{path: "/maybe", bearer: secret}, 202, "", true},
+		{"one trailing slash", req{path: "/notify/backup/", bearer: secret, body: "x"}, 202, "", true},
+		{"lower-case scheme", req{path: "/notify/backup", body: "x", header: http.Header{"Authorization": {"bearer " + secret}}}, 202, "", true},
+		{"parameter at the limit", req{path: "/comfy/a/" + long[1:], bearer: comfySecret, body: "x"}, 202, "", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -343,7 +444,7 @@ func TestStatuses(t *testing.T) {
 			if rec.Code != c.status {
 				t.Fatalf("status %d, body %s; want %d", rec.Code, rec.Body, c.status)
 			}
-			if rec.Code != http.StatusCreated {
+			if rec.Code != http.StatusAccepted {
 				errorBody(t, rec)
 			}
 			if got := rec.Header().Get("Allow"); got != c.allow {
@@ -352,15 +453,15 @@ func TestStatuses(t *testing.T) {
 			if c.status == 401 && rec.Header().Get("WWW-Authenticate") != "Bearer" {
 				t.Errorf("WWW-Authenticate = %q", rec.Header().Get("WWW-Authenticate"))
 			}
-			if n := len(f.stub.Emits(t)); (n > 0) != c.emits {
-				t.Errorf("decree emit ran %d times", n)
+			if n := len(f.emits(t)); (n > 0) != c.emits {
+				t.Errorf("decree got %d emits", n)
 			}
 		})
 	}
 }
 
-// TestRejectedRequestsRunNoDecree is the second acceptance criterion of 02.
-func TestRejectedRequestsRunNoDecree(t *testing.T) {
+// TestRejectedRequestsQueueNothing: no rejected request reaches decree.
+func TestRejectedRequestsQueueNothing(t *testing.T) {
 	f := newFixture(t, strings.Replace(exampleConfig(t), "max_body_bytes: 262144", "max_body_bytes: 8", 1))
 	for _, c := range []struct {
 		req    req
@@ -376,6 +477,9 @@ func TestRejectedRequestsRunNoDecree(t *testing.T) {
 			t.Errorf("%s %s: status %d, want %d", c.req.method, c.req.path, rec.Code, c.status)
 		}
 		errorBody(t, rec)
+	}
+	if n := len(f.emits(t)); n != 0 {
+		t.Errorf("decree got %d emits", n)
 	}
 	if calls := f.stub.Calls(t); len(calls) != 2 {
 		t.Errorf("decree calls %q, want only validation's --version and check", calls)
@@ -393,8 +497,8 @@ func TestBodyTooLargeChunked(t *testing.T) {
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status %d, want 413", rec.Code)
 	}
-	if len(f.stub.Emits(t)) != 0 {
-		t.Error("decree emit ran")
+	if len(f.emits(t)) != 0 {
+		t.Error("decree got an emit")
 	}
 }
 
@@ -425,31 +529,8 @@ func TestParameterOutsidePattern(t *testing.T) {
 			t.Errorf("%s: error %q", p, msg)
 		}
 	}
-	if n := len(f.stub.Emits(t)); n != 0 {
-		t.Errorf("decree emit ran %d times", n)
-	}
-}
-
-func TestDecreeEnvironmentNeverPassed(t *testing.T) {
-	f := newFixture(t, exampleConfig(t))
-	t.Setenv("DECREE_RUN_ID", "20261005T000000Z-abcdef")
-	t.Setenv("DECREE_MACHINE", "develop")
-	t.Setenv("DECREE_DATA_TITLE", "leak")
-	t.Setenv("TRACEPARENT", "00-11111111111111111111111111111111-2222222222222222-01")
-	t.Setenv("TRACESTATE", "a=b")
-	t.Setenv("DECREE_GO_TEST_KEPT", "no") // a DECREE_ prefix all the same
-	t.Setenv("KEPT_VAR", "yes")
-	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != 201 {
-		t.Fatalf("status %d", rec.Code)
-	}
-	e := f.stub.Emits(t)[0]
-	for _, kv := range e.Env {
-		if strings.HasPrefix(kv, "DECREE_") || strings.HasPrefix(kv, "TRACE") {
-			t.Errorf("decree saw %s", kv)
-		}
-	}
-	if v, ok := e.Getenv("KEPT_VAR"); v != "yes" || !ok {
-		t.Errorf("KEPT_VAR = %q, %v; the rest of the environment is kept", v, ok)
+	if n := len(f.emits(t)); n != 0 {
+		t.Errorf("decree got %d emits", n)
 	}
 }
 
@@ -479,68 +560,148 @@ func TestTraceContext(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFixture(t, exampleConfig(t))
-			if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x", header: c.header}); rec.Code != 201 {
-				t.Fatalf("status %d", rec.Code)
-			}
-			e := f.stub.Emits(t)[0]
-			parent, _ := e.Getenv("TRACEPARENT")
-			state, _ := e.Getenv("TRACESTATE")
-			if parent != c.parent || state != c.state {
-				t.Errorf("TRACEPARENT %q, TRACESTATE %q; want %q, %q", parent, state, c.parent, c.state)
+			accepted(t, f.do(t, req{path: "/notify/backup", bearer: secret, body: "x", header: c.header}))
+			e := f.emits(t)[0]
+			if e.Traceparent != c.parent || e.Tracestate != c.state {
+				t.Errorf("traceparent %q, tracestate %q; want %q, %q", e.Traceparent, e.Tracestate, c.parent, c.state)
 			}
 		})
 	}
 }
 
-// TestUmask: the messages decree writes are not world-readable.
-func TestUmask(t *testing.T) {
+// TestIdempotencyKey is the acceptance criterion: the same request twice
+// with Idempotency-Key: k1 is 202 twice with one id, both echo the header,
+// and decree queued one message.
+func TestIdempotencyKey(t *testing.T) {
 	f := newFixture(t, exampleConfig(t))
-	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != 201 {
-		t.Fatalf("status %d", rec.Code)
+	r := req{path: "/notify/backup", bearer: secret, body: "x", header: http.Header{"Idempotency-Key": {"k1"}}}
+	first := f.do(t, r)
+	second := f.do(t, r)
+	a, b := accepted(t, first), accepted(t, second)
+	if a["id"] != b["id"] || a["id"] == "" {
+		t.Errorf("ids %q and %q, want one", a["id"], b["id"])
 	}
-	e := f.stub.Emits(t)[0]
-	if e.Umask != "0027" {
-		t.Errorf("decree's umask %q, want 0027", e.Umask)
+	for _, rec := range []*httptest.ResponseRecorder{first, second} {
+		if got := rec.Header().Get("Idempotency-Key"); got != "k1" {
+			t.Errorf("Idempotency-Key %q, want k1 echoed", got)
+		}
 	}
-	st, err := os.Stat(e.StdinFile)
-	if err != nil {
-		t.Fatal(err)
+	if q := f.sock.Queued("notify"); q != 1 {
+		t.Errorf("decree queued %d, want 1", q)
 	}
-	if mode := st.Mode().Perm(); mode != 0o640 {
-		t.Errorf("a file decree creates has mode %#o, want 0640", mode)
+	for _, e := range f.emits(t) {
+		if e.IdempotencyKey != "http:/notify/{title}:k1" {
+			t.Errorf("idempotency_key %q", e.IdempotencyKey)
+		}
+	}
+	// Another endpoint's key k1 is another key.
+	other := accepted(t, f.do(t, req{path: "/notify", bearer: secret, body: "x", header: http.Header{"Idempotency-Key": {"k1"}}}))
+	if other["id"] == a["id"] {
+		t.Error("two endpoints share a key")
+	}
+	// No header, no key and no echo.
+	rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"})
+	accepted(t, rec)
+	if _, ok := rec.Header()["Idempotency-Key"]; ok {
+		t.Error("Idempotency-Key echoed without one")
 	}
 }
 
-func TestEmitFailures(t *testing.T) {
+func TestIdempotencyKeyInvalid(t *testing.T) {
+	f := newFixture(t, exampleConfig(t))
+	room := 255 - len("http:/notify/{title}:")
+	for name, h := range map[string][]string{
+		"empty":         {""},
+		"two":           {"a", "b"},
+		"control":       {"a\tb"},
+		"non-ASCII":     {"é"},
+		"256":           {strings.Repeat("k", 256)},
+		"over the room": {strings.Repeat("k", room+1)},
+	} {
+		rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x", header: http.Header{"Idempotency-Key": h}})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", name, rec.Code)
+			continue
+		}
+		if msg := errorBody(t, rec); !strings.Contains(msg, "Idempotency-Key") {
+			t.Errorf("%s: error %q", name, msg)
+		}
+	}
+	if n := len(f.emits(t)); n != 0 {
+		t.Errorf("decree got %d emits", n)
+	}
+	for _, k := range []string{"a b ~!", strings.Repeat("k", room)} {
+		rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x", header: http.Header{"Idempotency-Key": {k}}})
+		accepted(t, rec)
+	}
+}
+
+// TestQueueFull is the acceptance criterion: a machine with queue: 1 and
+// one message waiting answers 503 with Retry-After: 1, and nothing is
+// queued; decree is not even asked.
+func TestQueueFull(t *testing.T) {
+	f := newFixture(t, exampleConfig(t))
+	f.sock.SetQueue("notify", 1)
+	waitFor(t, "notify's bound", func() bool { n, b, _ := f.client.Available("notify"); return b && n == 1 })
+	accepted(t, f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}))
+	waitFor(t, "0 credits", func() bool { n, _, _ := f.client.Available("notify"); return n == 0 })
+
+	rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"})
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("status %d, Retry-After %q; want 503, 1", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if msg := errorBody(t, rec); msg != queueFull {
+		t.Errorf("error %q", msg)
+	}
+	if q, n := f.sock.Queued("notify"), len(f.emits(t)); q != 1 || n != 1 {
+		t.Errorf("%d queued, %d emits; want 1, 1: the gate answers at once", q, n)
+	}
+	// Another machine is not affected.
+	accepted(t, f.do(t, req{path: "/comfy/a/b", bearer: comfySecret, body: "x"}))
+	// A claim makes room.
+	f.sock.Claim("notify")
+	waitFor(t, "a credit", func() bool { n, _, _ := f.client.Available("notify"); return n == 1 })
+	accepted(t, f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}))
+}
+
+// TestSocketFailures: what decree's socket answers, and its silence, as
+// SPEC.md §4 step 7 maps them.
+func TestSocketFailures(t *testing.T) {
 	cases := []struct {
 		name   string
 		setup  func(t *testing.T, f *fixture)
 		status int
 		msg    string
 	}{
-		{"exit 1", func(t *testing.T, f *fixture) {
-			f.stub.SetEmit(t, 1, "error: param `priority` must be of type `int`\n")
+		{"invalid params", func(t *testing.T, f *fixture) {
+			f.sock.Fail("emit", &decreetest.RPCError{Code: -32602, Message: "Invalid params", Data: "param `priority` must be of type `int`"})
 		}, 400, "param `priority` must be of type `int`"},
-		{"exit 1, no stderr", func(t *testing.T, f *fixture) {
-			f.stub.SetEmit(t, 1, "")
-		}, 400, "decree rejected the message"},
-		{"exit 2", func(t *testing.T, f *fixture) {
-			f.stub.SetEmit(t, 2, "error: secret detail\n")
-		}, 500, queueFailed},
-		{"unreadable output", func(t *testing.T, f *fixture) {
-			f.stub.SetEmitOutput(t, "not json\n")
-		}, 500, queueFailed},
-		{"output without id", func(t *testing.T, f *fixture) {
-			f.stub.SetEmitOutput(t, `{"path": ".decree/inbox/x.md"}`)
-		}, 500, queueFailed},
-		{"timeout", func(t *testing.T, f *fixture) {
-			f.stub.SetEmitSleep(t, "5")
-			f.srv.EmitTimeout = 200 * time.Millisecond
-		}, 500, queueFailed},
+		{"invalid params without data", func(t *testing.T, f *fixture) {
+			f.sock.Fail("emit", &decreetest.RPCError{Code: -32602, Message: "Invalid params"})
+		}, 400, "Invalid params"},
+		{"queue full", func(t *testing.T, f *fixture) {
+			f.sock.Fail("emit", &decreetest.RPCError{Code: -32001, Message: "Queue full", Data: map[string]any{"machine": "notify", "queue": 3}})
+		}, 503, queueFull},
+		{"internal", func(t *testing.T, f *fixture) {
+			f.sock.Fail("emit", &decreetest.RPCError{Code: -32603, Message: "Internal error", Data: "secret detail"})
+		}, 503, queueFailed},
+		{"method not found", func(t *testing.T, f *fixture) {
+			f.sock.Fail("emit", &decreetest.RPCError{Code: -32601, Message: "Method not found"})
+		}, 503, queueFailed},
+		{"no answer in time", func(t *testing.T, f *fixture) {
+			f.sock.SetDelay("emit", 500*time.Millisecond)
+			f.srv.EmitTimeout = 100 * time.Millisecond
+		}, 503, noAnswer},
+		{"not connected", func(t *testing.T, f *fixture) {
+			f.sock.Close()
+			waitFor(t, "disconnected", func() bool { ok, _ := f.client.State(); return !ok })
+		}, 503, notConnected},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFixture(t, exampleConfig(t))
+			f.sock.SetQueue("notify", 3)
+			waitFor(t, "notify's bound", func() bool { n, b, _ := f.client.Available("notify"); return b && n == 3 })
 			c.setup(t, f)
 			rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"})
 			if rec.Code != c.status {
@@ -549,6 +710,48 @@ func TestEmitFailures(t *testing.T) {
 			if msg := errorBody(t, rec); msg != c.msg {
 				t.Errorf("error %q, want %q", msg, c.msg)
 			}
+			if c.status == 503 && rec.Header().Get("Retry-After") != "1" {
+				t.Errorf("Retry-After %q, want 1", rec.Header().Get("Retry-After"))
+			}
+			if c.status == 503 && c.name != "queue full" && c.name != "not connected" {
+				// Its credit is returned.
+				if n, _, _ := f.client.Available("notify"); n != 3 {
+					t.Errorf("%d credits, want 3", n)
+				}
+			}
 		})
+	}
+}
+
+// TestSharedGate: two endpoints feeding one machine draw from one count.
+func TestSharedGate(t *testing.T) {
+	f := newFixture(t, exampleConfig(t))
+	f.sock.SetQueue("notify", 1)
+	f.sock.SetDelay("emit", 300*time.Millisecond)
+	waitFor(t, "notify's bound", func() bool { n, b, _ := f.client.Available("notify"); return b && n == 1 })
+	done := make(chan int)
+	go func() { done <- f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}).Code }()
+	waitFor(t, "an emit in flight", func() bool { n, _, _ := f.client.Available("notify"); return n == 0 })
+	rec := f.do(t, req{path: "/notify", bearer: secret, body: "x"})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("the other endpoint: status %d, want 503", rec.Code)
+	}
+	if code := <-done; code != http.StatusAccepted {
+		t.Errorf("the first: status %d", code)
+	}
+}
+
+// TestNoSocket: a Server without a client answers 503 to emit.
+func TestNoSocket(t *testing.T) {
+	f := newFixture(t, exampleConfig(t))
+	srv, err := New(f.cfg, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Logger = f.srv.Logger
+	f.srv = srv
+	rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"})
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+		t.Errorf("status %d, Retry-After %q", rec.Code, rec.Header().Get("Retry-After"))
 	}
 }

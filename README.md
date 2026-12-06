@@ -1,6 +1,6 @@
 # decree-go
 
-decree-go is the HTTP front door of a [decree](https://github.com/jtmckay/decree) 0.6 project. Endpoints defined in one YAML file turn authenticated `POST`s into decree inbox messages, always through `decree emit`, so ids, validation of the machine and its typed `params`, and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through `decree reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status. It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
+decree-go is the HTTP front door of a [decree](https://github.com/jtmckay/decree) 0.6.3 project. Endpoints defined in one YAML file turn authenticated `POST`s into decree messages, always handed to the running daemon over its socket, `.decree/daemon.sock`, so ids, durable writes, validation of the machine and its typed `params`, idempotency keys, queue bounds and trace context stay decree's. An endpoint can instead reply to a run waiting in a `reply` state, through the socket's `reply`, such as an approval with its own secret, or serve one machine's `state/` folder over `GET`, read-only, such as a lease's status. It runs no work itself: `decree daemon` processes those messages, in a container of its own beside it, or supervised by decree-go when it runs outside Docker. The design, and the source of truth for every behaviour below, is [SPEC.md](SPEC.md).
 
 ## Install
 
@@ -27,12 +27,12 @@ endpoints:
       params: { title: '{{title}}', priority: high }
 ```
 
-From the project directory, a secret, a check, then the service. It sees `.decree/` read-only, except `inbox/`, where it queues messages:
+From the project directory, a secret, a check, then the service. It sees `.decree/` read-only, and queues messages through the daemon's socket in it, so it runs as the same user as the daemon:
 
 ```sh
 export DECREE_GO_SECRET=$(openssl rand -hex 32)
 IMAGE=ghcr.io/jtmckay/decree-go:latest
-MOUNTS="-v $PWD/.decree:/project/.decree:ro -v $PWD/.decree/inbox:/project/.decree/inbox"
+MOUNTS="-v $PWD/.decree:/project/.decree:ro"
 
 # validates the config, the machines and decree; exits 0 or 1
 docker run --rm --user "$(id -u):$(id -g)" $MOUNTS -e DECREE_GO_SECRET "$IMAGE" -check
@@ -43,7 +43,7 @@ docker run -d --name decree-go --restart unless-stopped --stop-timeout 15 \
   -p 127.0.0.1:8801:8801 "$IMAGE"
 ```
 
-and `decree install && decree daemon` in the project to process what it queues (decree 0.6 installs a project's plugins before the daemon runs), on the host or in a container ([below](#running-it-in-docker)).
+and `decree install && decree daemon` in the project, as the same user, to serve the socket and process what it queues (decree 0.6 installs a project's plugins before the daemon runs), on the host or in a container ([below](#running-it-in-docker)). Until the daemon serves `.decree/daemon.sock`, `POST`s answer `503` with `Retry-After`, and after the first 10 s `/healthz` is unhealthy.
 
 Then:
 
@@ -51,7 +51,7 @@ Then:
 curl -sS -X POST http://127.0.0.1:8801/notify/backup \
   -H "Authorization: Bearer $DECREE_GO_SECRET" \
   --data-binary 'The nightly backup finished.'
-# {"id":"20261005T073848Z-734a8f","path":".decree/inbox/20261005T073848Z-734a8f.md","machine":"notify"}
+# {"id":"20261005T073848.812166Z-734a8f","machine":"notify"}    (202 Accepted)
 ```
 
 Every key of the config, with its default, is in [SPEC.md §3](SPEC.md#3-configuration-decree-goyml) and in [`decree-go.schema.json`](decree-go.schema.json); [`example/.decree/decree-go.yml`](example/.decree/decree-go.yml) uses most of them. The config is reloaded when it changes, without restarting the daemon ([§8](SPEC.md#8-reloading-the-config)).
@@ -60,8 +60,18 @@ Every key of the config, with its default, is in [SPEC.md §3](SPEC.md#3-configu
 
 Every configured endpoint takes `Authorization: Bearer <secret>`, and has an `action` ([SPEC.md §3](SPEC.md#3-configuration-decree-goyml)). `emit` and `reply` take a `POST`; `read` takes `GET` and `HEAD`:
 
-- **`emit`** (the default) queues a new message. The body is opaque text, given to `decree emit` on stdin after an empty frontmatter block, so a body that starts with `---` is still body and only the config sets the message's frontmatter; it answers 201 with `{"id", "path", "machine"}`, and 400 when decree rejects the message (with decree's message).
-- **`reply`** replies to a run waiting in a `reply` state, with `decree reply <to> <event> [-m=<body>] --format json`; `<to>` is a wait id, or a run id for its current wait. The body is the optional note, passed unchanged as one argv entry. It answers 201 with `{"id", "path", "to", "event"}`, and 409 when the run is not waiting, or does not accept the event.
+- **`emit`** (the default) queues a new message with the socket's `emit`, for the config's machine and params, each param converted to the type the machine's `data` gives it (`rounds=2` is the integer 2; `rounds=two` is a 400 naming `rounds`). The body is opaque UTF-8 text and stays the body: over the socket it is never read as frontmatter. It answers **202** with `{"id", "machine"}` once decree owns the message, and 400 when decree rejects it (with decree's message).
+- **`reply`** replies to a run waiting in a `reply` state with the socket's `reply`, `to` and `event` from the config (`to` is a wait id, or a run id for its current wait). The body is the optional note, passed unchanged. It answers **202** with `{"id", "to", "event"}`, and 409 with decree's message when the run is not waiting, does not accept the event, or already has a reply.
+
+**`503` and `Retry-After: 1`** mean nothing was queued; try again later: the machine's `queue` is full (decree-go keeps decree's credits for each machine, and answers at once when they are spent, never waiting), or decree is not reachable or did not answer within 10 s. A machine without a `queue` takes at most `limits.max_in_flight` (64) emits in flight.
+
+**`Idempotency-Key`.** An `emit` request may name itself with an `Idempotency-Key` header (1 to 255 printable ASCII characters): decree-go sends it to decree as `http:<endpoint path>:<key>`, and a repeat within 24 hours queues nothing and answers the first `202` and id. The response echoes the header. So a client that saw no answer, or a `503` after a timeout, sends again safely:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8801/notify/backup \
+  -H "Authorization: Bearer $DECREE_GO_SECRET" -H 'Idempotency-Key: backup-2026-12-05' \
+  --data-binary 'The nightly backup finished.'
+```
 
 ```yaml
   # Answering a run's question, such as an approval, deserves its own secret.
@@ -104,13 +114,13 @@ curl -H "Authorization: Bearer $DECREE_GO_READ_SECRET" https://decree.example.co
 
 A script that polls can keep the `ETag` and send it back as `If-None-Match`, to get a `304` until the status changes.
 
-Each answers 401, 404, 405, 413 (not `read`) or 429 as [SPEC.md §4](SPEC.md#4-handling-a-request) describes, and 500 when decree, or reading the state, fails otherwise. Every error is JSON, `{"error": "…"}`.
+Each answers 401, 404, 405, 413 (not `read`) or 429 as [SPEC.md §4](SPEC.md#4-handling-a-request) describes; `emit` and `reply` answer 503 as above, and `read` 500 when reading the state fails. Every error is JSON, `{"error": "…"}`. A `read` endpoint is file-based and works with no daemon at all.
 
 Besides the endpoints ([§7](SPEC.md#7-health-and-openapi)):
 
 | Endpoint | Auth | Does |
 | --- | --- | --- |
-| `GET /healthz` | none | Always served. 200 `{"ok": true, "daemon": {"enabled", "running", "pid", "restarts", "since"}, "config": {"loaded_at", "error": null}}`. 503 with the same body when the daemon is enabled but not running, or the last config reload failed. Exempt from rate limits. `decree-go -healthcheck` requests it, for container health checks with no curl. |
+| `GET /healthz` | none | Always served. 200 `{"ok": true, "daemon": {"enabled", "running", "pid", "restarts", "since"}, "socket": {"path": ".decree/daemon.sock", "connected", "since", "grace"}, "config": {"loaded_at", "error": null}}`. 503 with the same body when the daemon is enabled but not running, decree's socket is not connected after the start-up grace period (`daemon.grace`, 10 s), or the last config reload failed. Exempt from rate limits. `decree-go -healthcheck` requests it, for container health checks with no curl. |
 | `GET /openapi.json` | none | Served only when `DECREE_GO_OPENAPI=true`, since it lists every path; otherwise a 404. An OpenAPI 3.1 document of every endpoint, described by its action, generated from the loaded config. |
 
 Neither path may be used by a configured endpoint.
@@ -130,32 +140,32 @@ decree's [SECURITY.md](https://github.com/jtmckay/decree/blob/main/SECURITY.md) 
 - **Secrets** come only from the environment and are at least 32 characters. Generate one with `openssl rand -hex 32`. Give an endpoint that reaches a powerful machine its own `secret_env`.
 - **Approvals get their own secret.** Answering a run's question, such as an approval, deserves its own secret: give each `action: reply` endpoint its own `secret_env`, as the example config's `/approve/{wait_id}` does, so a caller that may queue messages cannot also approve them.
 - **Listen on localhost:** publish the container's port on `127.0.0.1` (as above), or keep it on a Compose network, and expose the service only through a TLS reverse proxy, such as Caddy; decree-go does no TLS.
-- **Path parameters reach decree only as argv entries,** `--param` values or `decree reply`'s `<to>` and `<event>`: no shell, typed by decree, and restricted by their pattern (rejected, never repaired). Bodies reach decree only on stdin; a note only as the one argv entry `-m=<body>`.
+- **Path parameters reach decree only as JSON values** of the socket's `emit` params, converted to their data's type, or `reply`'s `to` and `event`: no shell, and restricted by their pattern (rejected, never repaired). A body reaches decree only as the message body, never read as frontmatter; a note only as `reply`'s `note`.
 - **No endpoint can choose the machine:** `message.machine` and `read.machine` are fixed in the config, and a placeholder is not allowed there.
 - **Read endpoints get their own secret,** since a machine's `state/` can hold anything it writes, as the example's `/leases/by-id/{id}` does with `DECREE_GO_READ_SECRET`. A `read` endpoint reaches only its machine's `state/` folder, after symlinks, never `runs/`, `inbox/`, `scripts/` or `.env`; anything else is a 404.
 - **Rate budgets:** authentication comes before either budget, so unauthenticated traffic can exhaust only the failure budget and never locks out a caller holding the right secret.
-- Messages may carry secrets, so decree-go runs with umask `027`, and it never passes its own `DECREE_*` variables on to decree.
+- **Connect, never write.** decree-go writes nothing into `.decree/` (but its lock, while it supervises the daemon outside Docker): it queues by connecting to the daemon's socket, which decree gives `inbox/`'s owner and group. Run decree-go as `inbox/`'s owner or in its group, the same uid/gid as the daemon.
 
 ## Running it in Docker
 
-The image runs `decree-go -config /project/.decree/decree-go.yml`; arguments are added after it, as `-check` above. It needs the project's `.decree/` mounted at `/project/.decree`, read-only, with `inbox/` mounted read-write over it: the endpoints write nothing but the messages `decree emit` and `decree reply` queue there, and with the daemon off decree-go writes nothing else. It listens on `0.0.0.0:8801` inside the container, its health check is `-healthcheck`, and it logs JSON lines on stderr. Run it as the owner of the project (`--user`, uid 1000 by default), the same user as the daemon, so the daemon can claim its messages.
+The image runs `decree-go -config /project/.decree/decree-go.yml`; arguments are added after it, as `-check` above. It needs the project's `.decree/` mounted at `/project/.decree`, read-only: decree-go needs no write access to `inbox/`, only permission to connect to the daemon's socket, `.decree/daemon.sock`, which means running as `inbox/`'s owner or in its group. So run both containers as one uid/gid (`--user`, uid 1000 by default), the owner of the project, and keep `.decree/` on a local volume or bind mount the two share on one host: a Unix socket does not cross a network filesystem. It listens on `0.0.0.0:8801` inside the container, its health check is `-healthcheck`, and it logs JSON lines on stderr.
 
 **The daemon runs in its own container.** The image sets `DECREE_GO_DAEMON=false`: `decree daemon` runs your machines' scripts, which need their own tools and the project read-write, so it does not belong in the container that takes requests. [`example/compose.yml`](example/compose.yml) runs both:
 
-- **`api`**, this image, with the mounts above (a `read` endpoint needs nothing more: `.decree/` is already mounted read-only), the secrets from a mode `600` `.env`, and the port on `127.0.0.1`;
-- **`daemon`**, built from [`example/daemon/Dockerfile`](example/daemon/Dockerfile): Ubuntu with decree `v0.6.0` and nothing your scripts need yet, which is yours to fill in. It runs `decree install && decree daemon`, mounts the whole project read-write and publishes no port.
+- **`api`**, this image, with `.decree/` read-only (a `read` endpoint needs nothing more), the secrets from a mode `600` `.env`, and the port on `127.0.0.1`;
+- **`daemon`**, built from [`example/daemon/Dockerfile`](example/daemon/Dockerfile): Ubuntu with decree `v0.6.3` and nothing your scripts need yet, which is yours to fill in. It runs `decree install && decree daemon`, serves the socket, mounts the whole project read-write and publishes no port.
 
-Copy `compose.yml` and `daemon/` to your project, and [`example/.decree/decree-go.yml`](example/.decree/decree-go.yml) into its `.decree/`.
+Both run as `1000:1000`. Copy `compose.yml` and `daemon/` to your project, and [`example/.decree/decree-go.yml`](example/.decree/decree-go.yml) into its `.decree/`, with the example machines in [`example/.decree/machines/`](example/.decree/machines) or your own. The example's `notify` takes one run at a time and lets one message wait (`queue: 1`), and its script takes 30 s, so three quick `POST /notify` show the third answered `503` with `Retry-After: 1`.
 
 The config's directory is mounted, not the file, so editing `.decree/decree-go.yml` reloads it ([SPEC.md §8](SPEC.md#8-reloading-the-config)).
 
 ### Building the image
 
-`docker build -t decree-go .` builds the same image from a checkout. `DECREE_TAG` picks the decree release whose `install.sh` and binary the image installs (default `v0.6.0`) and `VERSION` sets what `-version` prints. [`.github/workflows/docker.yml`](.github/workflows/docker.yml) tests, then publishes on every push to `main` and every `v*` tag; tagging a release is `git tag v1.2.3 && git push origin v1.2.3`.
+`docker build -t decree-go .` builds the same image from a checkout. `DECREE_TAG` picks the decree release whose `install.sh` and binary the image installs (default `v0.6.3`) and `VERSION` sets what `-version` prints. [`.github/workflows/docker.yml`](.github/workflows/docker.yml) tests, then publishes on every push to `main` and every `v*` tag; tagging a release is `git tag v1.2.3 && git push origin v1.2.3`.
 
 ### From source
 
-Needs Go 1.22 or newer to build, and `decree` 0.6.0 or newer on `PATH` (a `0.6.0-rc.N` release candidate counts) (or at `decree:` in the config) to run.
+Needs Go 1.22 or newer to build, and `decree` 0.6.3 or newer on `PATH` (or at `decree:` in the config) to run: older versions, and a 0.6.3 pre-release, fail `-check` naming the version found and 0.6.3.
 
 ```sh
 go install github.com/jtmckay/decree-go/cmd/decree-go@latest
@@ -168,6 +178,6 @@ decree-go -check && decree-go   # from the project directory; listens on 127.0.0
 gofmt -l . && go vet ./... && go test -race ./...
 ```
 
-Handler tests use a stub `decree`; the end-to-end test (`TestEndToEnd`) uses the real one, and is skipped with a note when `decree` (0.6.0 or newer) is not on `PATH`. It builds its temp project in decree 0.6's layout: `machines/<name>/machine.yml`, scripts in `machines/<name>/scripts/`, and a `reply` state answered through an `action: reply` endpoint.
+Handler tests use a stub `decree` and a stub of its daemon's socket (`internal/decreetest`); the end-to-end test (`TestEndToEnd`) uses the real ones, and is skipped with a note when `decree` (0.6.3 or newer) is not on `PATH`. It builds its temp project in decree 0.6's layout: `machines/<name>/machine.yml`, scripts in `machines/<name>/scripts/`, and a `reply` state answered through an `action: reply` endpoint, and checks typed params, `Idempotency-Key`, a full queue's `503` and that no request runs `decree`.
 
 This repository is built by decree itself: the `develop` machine's order files, in `.decree/machines/develop/order/`, implement SPEC.md one section at a time, with a Go gate (`gofmt`, `go vet`, `go test -race`). `decree daemon` runs them; `decree status` shows what ran.

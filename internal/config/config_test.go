@@ -39,6 +39,8 @@ func TestLoadDefaults(t *testing.T) {
 		{"decree", c.Decree, "decree"},
 		{"daemon.enabled", c.Daemon.Enabled, true},
 		{"daemon.interval", c.Daemon.Interval.Std(), 2 * time.Second},
+		{"daemon.grace", c.Daemon.Grace.Std(), 10 * time.Second},
+		{"limits.max_in_flight", c.Limits.MaxInFlight, 64},
 		{"limits.max_body_bytes", c.Limits.MaxBodyBytes, int64(262144)},
 		{"limits.rate_window", c.Limits.RateWindow.Std(), 60 * time.Second},
 		{"limits.rate_max", c.Limits.RateMax, 60},
@@ -65,8 +67,8 @@ func TestLoadAllKeys(t *testing.T) {
 listen: 0.0.0.0:9000
 secret_env: MY_SECRET
 decree: /opt/decree
-daemon: { enabled: false, interval: 1m }
-limits: { max_body_bytes: 10, rate_window: 1h, rate_max: 5, rate_fail_max: 2 }
+daemon: { enabled: false, interval: 1m, grace: 30s }
+limits: { max_body_bytes: 10, rate_window: 1h, rate_max: 5, rate_fail_max: 2, max_in_flight: 7 }
 endpoints:
   - path: /a/{x}
     secret_env: OTHER
@@ -86,10 +88,10 @@ endpoints:
 	if c.Listen != "0.0.0.0:9000" || c.SecretEnv != "MY_SECRET" || c.Decree != "/opt/decree" {
 		t.Errorf("top-level keys: %+v", c)
 	}
-	if c.Daemon.Enabled || c.Daemon.Interval.Std() != time.Minute {
+	if c.Daemon.Enabled || c.Daemon.Interval.Std() != time.Minute || c.Daemon.Grace.Std() != 30*time.Second {
 		t.Errorf("daemon = %+v", c.Daemon)
 	}
-	if c.Limits != (Limits{10, Duration(time.Hour), 5, 2}) {
+	if c.Limits != (Limits{10, Duration(time.Hour), 5, 2, 7}) {
 		t.Errorf("limits = %+v", c.Limits)
 	}
 	e := c.Endpoints[0]

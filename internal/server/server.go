@@ -9,12 +9,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
+	"os/exec"
 	"path"
 	"strings"
 	"time"
 
 	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/decreesock"
 )
 
 // ShutdownTimeout bounds how long in-flight requests may finish after
@@ -38,10 +39,9 @@ type Server struct {
 	openapi []byte
 	// reserved are the paths served besides the endpoints, /healthz first.
 	reserved []string
-	// EmitTimeout bounds each `decree emit` (SPEC.md §4 step 6).
+	// EmitTimeout bounds each emit and reply on decree's socket (SPEC.md
+	// §4 step 7).
 	EmitTimeout time.Duration
-	// Environ returns the service's environment; os.Environ by default.
-	Environ func() []string
 	// Logger receives the request records and emit failures; the default
 	// logger unless a test replaces it.
 	Logger *slog.Logger
@@ -52,10 +52,14 @@ type Server struct {
 	health func() health
 }
 
-// Options are the settings of the environment, read once at startup.
+// Options are the settings of the environment, read once at startup, and
+// what outlives a reload.
 type Options struct {
 	// OpenAPI serves GET /openapi.json: config.OpenAPIEnv.
 	OpenAPI bool
+	// Socket is the one client of decree's socket every write goes
+	// through, and its credit gate. Without one, emit and reply are 503s.
+	Socket *decreesock.Client
 }
 
 // New builds the route table of a validated config. Secrets are read from
@@ -77,7 +81,6 @@ func newServer(c *config.Config, b *budgets, opts Options) (*Server, error) {
 		projectDir:  c.ProjectDir,
 		maxBody:     c.Limits.MaxBodyBytes,
 		EmitTimeout: DefaultEmitTimeout,
-		Environ:     os.Environ,
 		Logger:      slog.Default(),
 		budgets:     b,
 		opts:        opts,
@@ -103,17 +106,33 @@ func newServer(c *config.Config, b *budgets, opts Options) (*Server, error) {
 	if err := handle(s.mux, "/", s.notFound); err != nil {
 		return nil, err
 	}
+	if sock := opts.Socket; sock != nil {
+		sock.SetMaxInFlight(c.Limits.MaxInFlight)
+		sock.Watch(s.emitMachines())
+	}
 	return s, nil
 }
 
-// Decree is the decree binary the server runs, resolved on PATH.
+// emitMachines are the machines the emit endpoints name: the ones whose
+// credits the socket client keeps.
+func (s *Server) emitMachines() []string {
+	var out []string
+	for _, e := range s.endpoints {
+		if e.action == config.ActionEmit {
+			out = append(out, e.machine)
+		}
+	}
+	return out
+}
+
+// Decree is the decree binary, resolved on PATH: the supervised daemon's.
 func (s *Server) Decree() string { return s.decree }
 
 // resolveDecree finds the decree binary, as `decree --version` did during
 // validation.
 func resolveDecree(c *config.Config) (string, error) {
 	bin := c.DecreeBinary()
-	p, err := lookPath(bin)
+	p, err := exec.LookPath(bin)
 	if err != nil {
 		return "", fmt.Errorf("cannot find %s: %w", bin, err)
 	}

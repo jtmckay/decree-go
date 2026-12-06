@@ -52,6 +52,8 @@ type Live struct {
 	lastErr error
 	// seen is the state of the file when it was last read.
 	seen fileStamp
+	// started is when serving began: the start of daemon.grace.
+	started time.Time
 }
 
 // NewLive serves s, built from c, which was loaded from path.
@@ -65,6 +67,7 @@ func NewLive(path string, c *config.Config, s *Server) *Live {
 		last:         c,
 		loadedAt:     time.Now(),
 		seen:         stampOf(path),
+		started:      time.Now(),
 	}
 	s.health = l.health
 	l.cur.Store(s)
@@ -154,7 +157,6 @@ func (l *Live) Reload() error {
 		return l.fail(err)
 	}
 	next.EmitTimeout = old.EmitTimeout
-	next.Environ = old.Environ
 	next.Logger = old.Logger
 	next.health = old.health
 	old.budgets.setLimits(serving.Limits)

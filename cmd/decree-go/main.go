@@ -19,6 +19,7 @@ import (
 
 	"github.com/jtmckay/decree-go/internal/config"
 	"github.com/jtmckay/decree-go/internal/daemon"
+	"github.com/jtmckay/decree-go/internal/decreesock"
 	"github.com/jtmckay/decree-go/internal/server"
 )
 
@@ -164,7 +165,14 @@ func runServe(path string, stderr io.Writer) int {
 	}
 	// Logs are JSON lines on stderr (SPEC.md §9).
 	slog.SetDefault(slog.New(slog.NewJSONHandler(stderr, nil)))
-	srv, err := server.New(c, server.Options{OpenAPI: openapi})
+	// Every write goes through decree's socket, on one connection that
+	// lives until decree-go stops (SPEC.md §4).
+	sock := decreesock.New(decreesock.Path(c.ProjectDir))
+	sockCtx, stopSock := context.WithCancel(context.Background())
+	sockDone := make(chan struct{})
+	go func() { defer close(sockDone); sock.Run(sockCtx) }()
+	defer func() { stopSock(); <-sockDone }()
+	srv, err := server.New(c, server.Options{OpenAPI: openapi, Socket: sock})
 	if err != nil {
 		fmt.Fprintf(stderr, "decree-go: %v\n", err)
 		return 1

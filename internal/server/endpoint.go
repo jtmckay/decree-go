@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jtmckay/decree-go/internal/config"
 )
@@ -27,9 +28,11 @@ type endpoint struct {
 	// action is config.ActionEmit, config.ActionReply or
 	// config.ActionRead.
 	action string
-	// machine and message are what an emit endpoint queues.
+	// machine and message are what an emit endpoint queues; types are
+	// the types of the machine's data, which each param is converted to.
 	machine string
 	message []messageParam
+	types   map[string]string
 	// to and event are what a reply endpoint replies, each possibly
 	// holding placeholders.
 	to, event string
@@ -92,6 +95,11 @@ func newEndpoint(c *config.Config, ce config.Endpoint) (*endpoint, error) {
 		return nil, fmt.Errorf("unknown action %q", ce.Action)
 	}
 	e.machine = ce.Message.Machine
+	types, err := config.MachineTypes(c.ProjectDir, e.machine)
+	if err != nil {
+		return nil, err
+	}
+	e.types = types
 	for _, p := range ce.Message.Params {
 		text, template, err := config.ParamText(p.Value)
 		if err != nil {
@@ -132,28 +140,59 @@ func (s *Server) serveEndpoint(w http.ResponseWriter, r *http.Request, e *endpoi
 		writeError(w, status, msg)
 		return
 	}
+	if !utf8.Valid(body) {
+		// decree's socket carries text: a body is never altered to fit.
+		writeError(w, http.StatusBadRequest, notUTF8)
+		return
+	}
 	if e.action == config.ActionReply {
 		s.reply(w, r, e, values, body)
 		return
 	}
 
-	// The message body gets a trailing newline if it lacks one.
+	params, msg := e.messageParams(values)
+	if msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	key, ok := idempotencyKey(r.Header, e.route)
+	if !ok {
+		writeError(w, http.StatusBadRequest, idempotencyBad)
+		return
+	}
+	if key != "" {
+		w.Header().Set("Idempotency-Key", key)
+	}
+	// The message body gets a trailing newline if it lacks one. It is sent
+	// as the body, never read as frontmatter.
 	if len(body) > 0 && body[len(body)-1] != '\n' {
 		body = append(body, '\n')
 	}
-	// decree emit reads frontmatter that opens stdin; an empty block first
-	// keeps the body opaque, so only the config sets the message's keys.
-	body = append([]byte(emptyFrontmatter), body...)
-	args := []string{"emit", "--machine", e.machine}
-	for _, p := range e.message {
-		v := p.text
-		if p.template {
-			v = config.Substitute(v, values)
-		}
-		args = append(args, "--param", p.key+"="+v)
+	s.emit(w, r, e, params, body, key)
+}
+
+// messageParams are the message's params, each with its placeholders
+// substituted and converted to the type the machine's data gives it, as
+// `decree emit --param` converts it (SPEC.md §4 step 6). A value that does
+// not convert is a message naming the param, and nothing is sent.
+func (e *endpoint) messageParams(values map[string]string) (map[string]any, string) {
+	if len(e.message) == 0 {
+		return nil, ""
 	}
-	args = append(args, "--format", "json")
-	s.emit(w, r, e, args, body)
+	out := make(map[string]any, len(e.message))
+	for _, p := range e.message {
+		text := p.text
+		if p.template {
+			text = config.Substitute(text, values)
+		}
+		typ := e.types[p.key]
+		v, ok := config.ConvertParam(typ, text)
+		if !ok {
+			return nil, fmt.Sprintf("param %s must be of type %s", p.key, typ)
+		}
+		out[p.key] = v
+	}
+	return out, ""
 }
 
 // authorized checks `Authorization: Bearer <secret>` (SPEC.md §4 step 2):

@@ -25,7 +25,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 // lets the in-flight request finish.
 func TestGracefulShutdown(t *testing.T) {
 	f := newFixture(t, exampleConfig(t))
-	f.stub.SetEmitSleep(t, "1")
+	f.sock.SetDelay("emit", time.Second)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +49,7 @@ func TestGracefulShutdown(t *testing.T) {
 		resp.Body.Close()
 		status <- resp.StatusCode
 	}()
-	waitFor(t, "decree emit to start", func() bool { return len(f.stub.Emits(t)) == 1 })
+	waitFor(t, "the emit to reach decree", func() bool { return len(f.emits(t)) == 1 })
 	cancel()
 
 	waitFor(t, "the listener to close", func() bool {
@@ -64,8 +64,8 @@ func TestGracefulShutdown(t *testing.T) {
 		t.Fatalf("Serve returned %v before the in-flight request finished", err)
 	default:
 	}
-	if got := <-status; got != http.StatusCreated {
-		t.Errorf("in-flight request: status %d, want 201", got)
+	if got := <-status; got != http.StatusAccepted {
+		t.Errorf("in-flight request: status %d, want 202", got)
 	}
 	select {
 	case err := <-served:

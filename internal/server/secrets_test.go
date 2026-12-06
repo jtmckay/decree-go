@@ -21,7 +21,7 @@ func withDefaultSecrets(t *testing.T) string {
 
 // TestAcceptanceApproveOwnSecret: the example's reply endpoint,
 // /approve/{wait_id}, takes its own secret: the top-level one is a 401,
-// its own a 201, and its own opens no other endpoint.
+// its own a 202, and its own opens no other endpoint.
 func TestAcceptanceApproveOwnSecret(t *testing.T) {
 	f := newFixture(t, exampleConfig(t))
 	var ep config.Endpoint
@@ -37,12 +37,12 @@ func TestAcceptanceApproveOwnSecret(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("the top-level secret: status %d, body %s; want 401", rec.Code, rec.Body)
 	}
-	if n := len(f.stub.Invocations(t, "reply")); n != 0 {
+	if n := len(f.sock.Requests("reply")); n != 0 {
 		t.Errorf("decree reply ran %d times on a rejected reply", n)
 	}
 	rec = f.do(t, req{path: "/approve/r.w3", bearer: approveSecret, body: "ok"})
-	if rec.Code != http.StatusCreated {
-		t.Errorf("its own secret: status %d, body %s; want 201", rec.Code, rec.Body)
+	if rec.Code != http.StatusAccepted {
+		t.Errorf("its own secret: status %d, body %s; want 202", rec.Code, rec.Body)
 	}
 	if rec := f.do(t, req{path: "/notify/backup", bearer: approveSecret, body: "x"}); rec.Code != http.StatusUnauthorized {
 		t.Errorf("POST /notify/backup with the approve secret: %d, want 401", rec.Code)
@@ -57,7 +57,7 @@ func TestReplyFallsBackToDefaultSecret(t *testing.T) {
 		r      req
 		status int
 	}{
-		{req{path: "/approve/r", bearer: secret}, http.StatusCreated},
+		{req{path: "/approve/r", bearer: secret}, http.StatusAccepted},
 		{req{path: "/approve/r", bearer: approveSecret}, http.StatusUnauthorized},
 		{req{path: "/approve/r", bearer: comfySecret}, http.StatusUnauthorized},
 	} {
@@ -70,8 +70,8 @@ func TestReplyFallsBackToDefaultSecret(t *testing.T) {
 	t.Setenv("MY_SECRET", otherDefault)
 	cfg := strings.Replace(withDefaultSecrets(t), "secret_env: DECREE_GO_SECRET", "secret_env: MY_SECRET", 1)
 	g := newFixture(t, cfg)
-	if rec := g.do(t, req{path: "/approve/r", bearer: otherDefault}); rec.Code != http.StatusCreated {
-		t.Errorf("reply with the top-level MY_SECRET: %d, want 201", rec.Code)
+	if rec := g.do(t, req{path: "/approve/r", bearer: otherDefault}); rec.Code != http.StatusAccepted {
+		t.Errorf("reply with the top-level MY_SECRET: %d, want 202", rec.Code)
 	}
 }
 

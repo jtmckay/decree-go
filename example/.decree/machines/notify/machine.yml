@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=../../schema/v1/machine.schema.json
+# The example's /notify endpoints queue messages for this machine. One run at a
+# time, and at most one message waits: while a run sends and one message waits,
+# the next POST /notify is a 503 with Retry-After: 1, and nothing is queued.
+name: notify
+description: Send a notification; an example machine with a bounded queue.
+concurrency: 1
+queue: 1
+initial: send
+data:
+  title:    { type: string, default: Untitled }
+  priority: { type: string, default: low }
+states:
+  send:   { invoke: send, transitions: { done: done } }
+  done:   { final: true }
+  failed: { final: true }

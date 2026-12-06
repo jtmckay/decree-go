@@ -609,7 +609,7 @@ func TestReadLogsRoute(t *testing.T) {
 // takes POST, and GET on it is a 405.
 func TestReadEmitUnchanged(t *testing.T) {
 	f, _ := readFixture(t, readConfig)
-	if rec := f.do(t, req{path: "/notify", bearer: secret, body: "x"}); rec.Code != http.StatusCreated {
+	if rec := f.do(t, req{path: "/notify", bearer: secret, body: "x"}); rec.Code != http.StatusAccepted {
 		t.Errorf("POST /notify: %d %s", rec.Code, rec.Body)
 	}
 	if rec := f.do(t, get("/notify", secret)); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "POST" {

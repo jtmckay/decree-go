@@ -1,144 +1,148 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"os/exec"
 	"regexp"
 	"strings"
-	"time"
+
+	"github.com/jtmckay/decree-go/internal/decreesock"
 )
 
-// DefaultEmitTimeout bounds each `decree emit` (SPEC.md §4 step 6).
-const DefaultEmitTimeout = 10 * time.Second
+// DefaultEmitTimeout bounds each emit or reply on decree's socket: a call
+// with no answer by then is a 503 (SPEC.md §4 step 7).
+const DefaultEmitTimeout = decreesock.DefaultCallTimeout
 
-// emptyFrontmatter opens every emit's stdin (SPEC.md §4 step 6).
-const emptyFrontmatter = "---\n---\n"
+// RetryAfter is the Retry-After of every 503 from emit and reply, in
+// seconds.
+const RetryAfter = "1"
 
-// queueFailed is the body of every 500 from emit; the details are logged.
-const queueFailed = "could not queue the message"
+// Messages of the 503s of emit and reply. None repeats decree's text.
+const (
+	queueFull      = "the machine's queue is full; try again later"
+	notConnected   = "decree is not reachable; try again later"
+	noAnswer       = "decree did not answer in time; try again later"
+	queueFailed    = "could not queue the message; try again later"
+	replyFailed    = "could not queue the reply; try again later"
+	notUTF8        = "the body must be UTF-8"
+	idempotencyBad = "Idempotency-Key must be one value of 1 to 255 printable ASCII characters"
+)
 
-var lookPath = exec.LookPath
+// IdempotencyPrefix opens every idempotency_key decree-go sends for an
+// HTTP request: http:<endpoint path>:<Idempotency-Key>.
+const IdempotencyPrefix = "http:"
 
-// emitResult is `decree emit --format json` (schema/v1/cli/emit.schema.json)
-// and `decree reply --format json` (reply.schema.json), which share a shape.
-type emitResult struct {
-	ID   string `json:"id"`
-	Path string `json:"path"`
-}
+// maxIdempotencyKey is the longest idempotency_key decree takes, the
+// prefix and endpoint path included.
+const maxIdempotencyKey = 255
 
-// emit runs decree with args and the body on stdin, and responds as
-// SPEC.md §4 step 7 says.
-func (s *Server) emit(w http.ResponseWriter, r *http.Request, e *endpoint, args []string, body []byte) {
-	res := s.runDecree(r, args, body)
-	fail := func(reason string, attrs ...any) {
-		attrs = append([]any{"route", e.route, "machine", e.machine, "reason", reason,
-			"stderr", strings.TrimSpace(res.stderr.String())}, attrs...)
-		s.Logger.Error("decree emit failed", attrs...)
-		writeError(w, http.StatusInternalServerError, queueFailed)
+// emit sends an emit endpoint's message to decree's socket, and responds
+// as SPEC.md §4 step 7 says.
+func (s *Server) emit(w http.ResponseWriter, r *http.Request, e *endpoint, params map[string]any, body []byte, key string) {
+	p := decreesock.EmitParams{Machine: e.machine, Params: params, Body: string(body)}
+	if key != "" {
+		p.IdempotencyKey = IdempotencyPrefix + e.route + ":" + key
 	}
-	switch {
-	case res.timedOut:
-		fail("timed out after " + s.EmitTimeout.String())
-	case res.exitCode() == 1:
-		writeError(w, http.StatusBadRequest, decreeMessage(res.stderr.String(), "decree rejected the message"))
-	case res.err != nil:
-		fail(res.err.Error())
-	default:
-		var out emitResult
-		if jerr := json.Unmarshal(res.stdout.Bytes(), &out); jerr != nil || out.ID == "" || out.Path == "" {
-			fail("unreadable output", "stdout", strings.TrimSpace(res.stdout.String()))
-			return
-		}
-		logged(r).messageID = out.ID
-		writeJSON(w, http.StatusCreated, map[string]string{
-			"id":      out.ID,
-			"path":    out.Path,
-			"machine": e.machine,
-		})
-	}
-}
-
-// decreeResult is how a decree command ended.
-type decreeResult struct {
-	stdout, stderr bytes.Buffer
-	// err is the error of exec.Cmd.Run.
-	err error
-	// timedOut is whether the timeout killed it.
-	timedOut bool
-}
-
-// exitCode is decree's exit code, or -1 when it did not exit by itself.
-func (res *decreeResult) exitCode() int {
-	if res.timedOut {
-		return -1
-	}
-	if res.err == nil {
-		return 0
-	}
-	var exitErr *exec.ExitError
-	if errors.As(res.err, &exitErr) {
-		return exitErr.ExitCode()
-	}
-	return -1
-}
-
-// runDecree runs decree with args in the project, with stdin, the
-// request's environment of SPEC.md §4 step 6 and the EmitTimeout. The
-// request's context is not used: once started, a command finishes even if
-// the client goes away, so a queued message is never cut short.
-func (s *Server) runDecree(r *http.Request, args []string, stdin []byte) *decreeResult {
+	p.Traceparent, p.Tracestate = traceContext(r.Header)
 	ctx, cancel := context.WithTimeout(context.Background(), s.EmitTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, s.decree, args...)
-	cmd.Dir = s.projectDir
-	cmd.Env = childEnv(s.Environ(), r.Header)
-	cmd.Stdin = bytes.NewReader(stdin)
-	res := &decreeResult{}
-	cmd.Stdout, cmd.Stderr = &res.stdout, &res.stderr
-	// A child that keeps the pipes open after decree is killed must not
-	// hold the response.
-	cmd.WaitDelay = time.Second
-	res.err = cmd.Run()
-	res.timedOut = ctx.Err() != nil
-	return res
-}
-
-// decreeMessage is decree's error message from its stderr, without the
-// "error: " label it prints before it, or fallback when it printed none.
-func decreeMessage(stderr, fallback string) string {
-	msg := strings.TrimSpace(stderr)
-	msg = strings.TrimSpace(strings.TrimPrefix(msg, "error:"))
-	if msg == "" {
-		return fallback
+	res, err := s.sock().Emit(ctx, p)
+	if err != nil {
+		s.socketFailed(w, e, "emit", err, http.StatusBadRequest, queueFailed)
+		return
 	}
-	return msg
+	logged(r).messageID = res.ID
+	writeJSON(w, http.StatusAccepted, map[string]string{
+		"id":      res.ID,
+		"machine": e.machine,
+	})
 }
 
-// childEnv is the environment of decree (SPEC.md §4 step 6): the service's
-// without any DECREE_* variable, and with TRACEPARENT and TRACESTATE taken
-// from the request's headers only when they are valid W3C Trace Context.
-func childEnv(base []string, h http.Header) []string {
-	env := make([]string, 0, len(base)+2)
-	for _, kv := range base {
-		name, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(name, "DECREE_") || name == "TRACEPARENT" || name == "TRACESTATE" {
-			continue
+// sock is the socket client, or one that never connects when the server
+// was built without one.
+func (s *Server) sock() *decreesock.Client {
+	if s.opts.Socket != nil {
+		return s.opts.Socket
+	}
+	return unconnected
+}
+
+// unconnected is a client that is never run: every call is
+// ErrNotConnected.
+var unconnected = decreesock.New("")
+
+// socketFailed answers a refused or failed socket call (SPEC.md §4 step
+// 7): decree's -32602 is invalid with decree's message; a full queue, an
+// empty credit gate, -32603, no connection and no answer are a 503 with
+// Retry-After. Which one is decided by the error's code, never by
+// decree's text.
+func (s *Server) socketFailed(w http.ResponseWriter, e *endpoint, method string, err error, invalid int, failed string) {
+	var re *decreesock.RPCError
+	isRPC := errors.As(err, &re)
+	attrs := []any{"route", e.route, "method", method, "error", err.Error()}
+	if e.machine != "" {
+		attrs = append(attrs, "machine", e.machine)
+	}
+	switch {
+	case isRPC && re.Code == decreesock.CodeInvalidParams:
+		writeError(w, invalid, re.Text())
+		return
+	case isRPC && re.Code == decreesock.CodeQueueFull, errors.Is(err, decreesock.ErrNoCredits):
+		s.Logger.Warn("queue full", attrs...)
+		unavailable(w, queueFull)
+	case errors.Is(err, decreesock.ErrNotConnected):
+		s.Logger.Error("decree's socket is not connected", attrs...)
+		unavailable(w, notConnected)
+	case errors.Is(err, decreesock.ErrTimeout):
+		s.Logger.Error("decree's socket did not answer in time", attrs...)
+		unavailable(w, noAnswer)
+	default:
+		s.Logger.Error("decree's socket call failed", attrs...)
+		unavailable(w, failed)
+	}
+}
+
+// unavailable is a 503 with Retry-After: decree may take the request
+// later.
+func unavailable(w http.ResponseWriter, msg string) {
+	w.Header().Set("Retry-After", RetryAfter)
+	writeError(w, http.StatusServiceUnavailable, msg)
+}
+
+// idempotencyKey is the request's Idempotency-Key header: "" when it has
+// none, else one value of 1 to 255 printable ASCII characters (space to
+// ~) that fits decree's limit with its prefix. ok is false otherwise.
+func idempotencyKey(h http.Header, route string) (key string, ok bool) {
+	vs := h.Values("Idempotency-Key")
+	switch len(vs) {
+	case 0:
+		return "", true
+	case 1:
+	default:
+		return "", false
+	}
+	k := vs[0]
+	if k == "" || len(k) > maxIdempotencyKey || len(IdempotencyPrefix)+len(route)+1+len(k) > maxIdempotencyKey {
+		return "", false
+	}
+	for i := 0; i < len(k); i++ {
+		if k[i] < ' ' || k[i] > '~' {
+			return "", false
 		}
-		env = append(env, kv)
 	}
+	return k, true
+}
+
+// traceContext is the request's traceparent and tracestate when they are
+// valid W3C Trace Context, else "" (SPEC.md §4 step 6).
+func traceContext(h http.Header) (parent, state string) {
 	tp, ok := traceparent(h)
 	if !ok {
-		return env
+		return "", ""
 	}
-	env = append(env, "TRACEPARENT="+tp)
-	if ts, ok := tracestate(h); ok {
-		env = append(env, "TRACESTATE="+ts)
-	}
-	return env
+	ts, _ := tracestate(h)
+	return tp, ts
 }
 
 var (

@@ -185,9 +185,11 @@ func TestAcceptanceDaemonRestarts(t *testing.T) {
 // request has finished, and is not killed when it exits on it.
 func TestAcceptanceShutdownOrder(t *testing.T) {
 	path, stub := exampleProject(t)
-	stub.SetEmitSleep(t, "1")
+	sock := projectSocket(t, path)
+	sock.SetDelay("emit", time.Second)
 	in := serve(t, path)
 	pid := daemonPID(t, stub)
+	waitFor(t, "the credit watch", func() bool { return sock.Watchers() == 1 })
 
 	status := make(chan int, 1)
 	go func() {
@@ -202,25 +204,20 @@ func TestAcceptanceShutdownOrder(t *testing.T) {
 		resp.Body.Close()
 		status <- resp.StatusCode
 	}()
-	waitFor(t, "decree emit to start", func() bool { return len(stub.Emits(t)) == 1 })
+	waitFor(t, "the emit to reach decree", func() bool { return len(sock.Requests("emit")) == 1 })
 	if code := in.terminate(t, 10*time.Second); code != 0 {
 		t.Errorf("exit %d; stderr:\n%s", code, in.stderr)
 	}
-	if got := <-status; got != http.StatusCreated {
-		t.Errorf("in-flight request: %d, want 201", got)
+	if got := <-status; got != http.StatusAccepted {
+		t.Errorf("in-flight request: %d, want 202", got)
 	}
 
-	var order []string
-	for _, e := range stub.Events(t) {
-		if e.Kind != "start" {
-			order = append(order, e.Kind)
-		}
+	terms := stub.DaemonEvents(t, "term")
+	if len(terms) != 1 || terms[0].PID != pid {
+		t.Fatalf("SIGTERMs %+v, want one to %d", terms, pid)
 	}
-	if strings.Join(order, " ") != "emit-done term" {
-		t.Errorf("events %q, want the emit to finish before the daemon's SIGTERM", order)
-	}
-	if terms := stub.DaemonEvents(t, "term"); len(terms) != 1 || terms[0].PID != pid {
-		t.Errorf("SIGTERMs %+v, want one to %d", terms, pid)
+	if answered := sock.Requests("emit")[0].Answered; answered.IsZero() || !answered.Before(terms[0].Time) {
+		t.Errorf("emit answered at %v, SIGTERM at %v: want the emit to finish before the daemon's SIGTERM", answered, terms[0].Time)
 	}
 	if alive(pid) {
 		t.Error("the daemon outlived decree-go")

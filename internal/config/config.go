@@ -18,11 +18,15 @@ const (
 	DefaultConfigPath = "./decree-go.yml"
 	// DefaultProject is the config's directory, or its parent when the
 	// config is in .decree/ (see Load).
-	DefaultProject      = "."
-	DefaultListen       = "127.0.0.1:8801"
-	DefaultSecretEnv    = "DECREE_GO_SECRET"
-	DefaultDecree       = "decree"
-	DefaultInterval     = 2 * time.Second
+	DefaultProject   = "."
+	DefaultListen    = "127.0.0.1:8801"
+	DefaultSecretEnv = "DECREE_GO_SECRET"
+	DefaultDecree    = "decree"
+	DefaultInterval  = 2 * time.Second
+	// DefaultGrace is how long after startup /healthz is healthy without
+	// a connection to decree's socket, so a supervised daemon can come up.
+	DefaultGrace        = 10 * time.Second
+	DefaultMaxInFlight  = 64
 	DefaultMaxBodyBytes = 262144
 	DefaultRateWindow   = 60 * time.Second
 	DefaultRateMax      = 60
@@ -83,14 +87,19 @@ type Config struct {
 type Daemon struct {
 	Enabled  bool     `yaml:"enabled"`
 	Interval Duration `yaml:"interval"`
+	// Grace is the start-up grace period of /healthz: until it ends, not
+	// yet being connected to decree's socket is healthy.
+	Grace Duration `yaml:"grace"`
 }
 
-// Limits are the request body cap and the two rate budgets (SPEC.md §6).
+// Limits are the request body cap, the two rate budgets (SPEC.md §6) and
+// the emits in flight for a machine without a queue bound (§4).
 type Limits struct {
 	MaxBodyBytes int64    `yaml:"max_body_bytes"`
 	RateWindow   Duration `yaml:"rate_window"`
 	RateMax      int      `yaml:"rate_max"`
 	RateFailMax  int      `yaml:"rate_fail_max"`
+	MaxInFlight  int      `yaml:"max_in_flight"`
 }
 
 // Paths served besides the endpoints (SPEC.md §7). A configured endpoint
@@ -225,12 +234,13 @@ func defaults() Config {
 		Listen:    DefaultListen,
 		SecretEnv: DefaultSecretEnv,
 		Decree:    DefaultDecree,
-		Daemon:    Daemon{Enabled: true, Interval: Duration(DefaultInterval)},
+		Daemon:    Daemon{Enabled: true, Interval: Duration(DefaultInterval), Grace: Duration(DefaultGrace)},
 		Limits: Limits{
 			MaxBodyBytes: DefaultMaxBodyBytes,
 			RateWindow:   Duration(DefaultRateWindow),
 			RateMax:      DefaultRateMax,
 			RateFailMax:  DefaultRateFailMax,
+			MaxInFlight:  DefaultMaxInFlight,
 		},
 	}
 }

@@ -1,6 +1,7 @@
 # decree-go in front of the decree project in this directory, and the
 # `decree daemon` that processes what it queues. Copy this file and daemon/
-# to your project, and .decree/decree-go.yml into its .decree/, then:
+# to your project, and .decree/decree-go.yml into its .decree/ (with the
+# example machines in .decree/machines/, or your own), then:
 #
 #   printf '%s=%s\n' \
 #     DECREE_GO_SECRET "$(openssl rand -hex 32)" \
@@ -13,20 +14,22 @@
 #   docker compose logs -f
 
 services:
-  # Takes the requests. It can only queue messages, and read what a read
-  # endpoint serves: .decree/ is read-only but for inbox/, and nothing else
-  # of the project is mounted.
+  # Takes the requests. It can only queue messages, through the daemon's
+  # socket, and read what a read endpoint serves: .decree/ is read-only, and
+  # nothing else of the project is mounted. It writes nothing into .decree/.
   api:
     image: ghcr.io/jtmckay/decree-go:latest
     restart: unless-stopped
     # On SIGTERM it finishes in-flight requests, for up to 10 s.
     stop_grace_period: 15s
-    # The owner of this directory, `id -u`:`id -g`, the same as the daemon's,
-    # so that the daemon can claim the messages this one writes.
+    # One uid/gid for both containers: the owner of this directory, `id -u`:`id -g`.
+    # The daemon gives .decree/daemon.sock inbox/'s owner and group, so
+    # connecting to it takes running as inbox/'s owner or in its group.
     user: "1000:1000"
     volumes:
+      # A local bind mount, shared with the daemon on this host: a Unix
+      # socket does not cross a network filesystem.
       - ./.decree:/project/.decree:ro
-      - ./.decree/inbox:/project/.decree/inbox
     ports:
       # Localhost only; put a TLS reverse proxy in front of it.
       - 127.0.0.1:8801:8801
@@ -47,6 +50,7 @@ services:
     # On SIGTERM decree interrupts the running script and records it as
     # interrupted; give it time before the SIGKILL.
     stop_grace_period: 30s
+    # The same uid/gid as the api's: see above.
     user: "1000:1000"
     # decree 0.6 installs the project's plugins before the daemon runs;
     # exec hands the shell's pid, and so the SIGTERM, to the daemon.

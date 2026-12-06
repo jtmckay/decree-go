@@ -1,0 +1,4 @@
+#!/bin/sh
+# Replace with a call to ComfyUI's API; the message body is the prompt.
+set -e
+echo "render $DECREE_DATA_WORKFLOW to $DECREE_DATA_OUTPUT_PREFIX"

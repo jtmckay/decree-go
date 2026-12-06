@@ -49,7 +49,7 @@ var wrongBearer = strings.Repeat("z", 64)
 
 // TestAcceptanceFailureBudget is the first acceptance criterion of 03:
 // with rate_fail_max 10, eleven requests with a wrong bearer end with 429,
-// and a request with the right one that follows is a 201.
+// and a request with the right one that follows is a 202.
 func TestAcceptanceFailureBudget(t *testing.T) {
 	f := newFixture(t, limitsConfig(t, 60, 10))
 	f.clock()
@@ -65,8 +65,8 @@ func TestAcceptanceFailureBudget(t *testing.T) {
 		errorBody(t, rec)
 	}
 	rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("right bearer: status %d, body %s; want 201", rec.Code, rec.Body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("right bearer: status %d, body %s; want 202", rec.Code, rec.Body)
 	}
 }
 
@@ -105,8 +105,8 @@ func TestFailureBudgetCoversRoutingAndMethod(t *testing.T) {
 			}
 		}
 	}
-	if n := len(f.stub.Emits(t)); n != 0 {
-		t.Errorf("decree emit ran %d times", n)
+	if n := len(f.emits(t)); n != 0 {
+		t.Errorf("decree got %d emits", n)
 	}
 }
 
@@ -120,8 +120,8 @@ func TestRequestBudget(t *testing.T) {
 		{path: "/notify/backup", bearer: secret, body: "x"},
 		{path: "/comfy/a/b", bearer: comfySecret, body: "x"},
 	} {
-		if rec := f.do(t, r); rec.Code != http.StatusCreated {
-			t.Fatalf("%s: status %d, want 201", r.path, rec.Code)
+		if rec := f.do(t, r); rec.Code != http.StatusAccepted {
+			t.Fatalf("%s: status %d, want 202", r.path, rec.Code)
 		}
 	}
 	rec := f.do(t, req{path: "/notify", bearer: secret, body: "x"})
@@ -129,8 +129,8 @@ func TestRequestBudget(t *testing.T) {
 		t.Fatalf("over rate_max: status %d, want 429", rec.Code)
 	}
 	errorBody(t, rec)
-	if n := len(f.stub.Emits(t)); n != 3 {
-		t.Errorf("decree emit ran %d times, want 3", n)
+	if n := len(f.emits(t)); n != 3 {
+		t.Errorf("decree got %d emits, want 3", n)
 	}
 }
 
@@ -174,8 +174,8 @@ func TestUnauthenticatedCannotStarveCallers(t *testing.T) {
 		f.do(t, req{path: "/nope", body: "x"})
 	}
 	for i := 0; i < 5; i++ {
-		if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusCreated {
-			t.Fatalf("authenticated #%d: status %d, want 201", i+1, rec.Code)
+		if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusAccepted {
+			t.Fatalf("authenticated #%d: status %d, want 202", i+1, rec.Code)
 		}
 	}
 }
@@ -215,8 +215,8 @@ func TestAuthenticated400SpendsRequestBudget(t *testing.T) {
 		t.Fatalf("wrong bearer: status %d, want 401", rec.Code)
 	}
 	// The three 400s spent rate_max: one request is left of four.
-	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusCreated {
-		t.Fatalf("fourth authenticated: status %d, want 201", rec.Code)
+	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusAccepted {
+		t.Fatalf("fourth authenticated: status %d, want 202", rec.Code)
 	}
 	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("fifth authenticated: status %d, want 429", rec.Code)

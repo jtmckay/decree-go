@@ -1,18 +1,26 @@
 # decree-go and the decree binary it runs, on Debian slim. CI publishes it
 # as ghcr.io/jtmckay/decree-go (.github/workflows/docker.yml).
 #
-# Mount the project's .decree/ at /project/.decree, read-only, and its inbox/
-# read-write over it: the config is .decree/decree-go.yml, and the
-# endpoints only ever write messages to inbox/. Arguments follow the -config,
-# so `docker run … decree-go -check` checks the mounted config.
+# Mount the project's .decree/ at /project/.decree, read-only: the config is
+# .decree/decree-go.yml, and decree-go writes nothing there. Every message it
+# queues goes through the running daemon's socket, .decree/daemon.sock, so it
+# needs no write access to inbox/, only permission to connect to the socket:
+# run it as inbox/'s owner or in its group, the same uid/gid as the daemon's
+# container (USER below is 1000:1000; compose's `user:` overrides it). Keep
+# .decree/ on a local volume or bind mount, shared by both containers on one
+# host: a Unix socket does not cross a network filesystem.
+# Arguments follow the -config, so `docker run … decree-go -check` checks the
+# mounted config; the image's decree binary is what -check runs.
 # The daemon is off (DECREE_GO_DAEMON=false): it runs your scripts, which
 # need their own tools and the project read-write, so run `decree daemon` in a
-# container of its own (example/compose.yml).
+# container of its own (example/compose.yml). /healthz is healthy for
+# daemon.grace (10 s) before the daemon's socket is up, then only while
+# decree-go is connected to it.
 #
 #   docker build -t decree-go .
-#   docker build --build-arg DECREE_TAG=v0.6.0 --build-arg VERSION=v1.0.0 -t decree-go .
+#   docker build --build-arg DECREE_TAG=v0.6.3 --build-arg VERSION=v1.0.0 -t decree-go .
 
-ARG DECREE_TAG=v0.6.0
+ARG DECREE_TAG=v0.6.3
 
 FROM golang:1.22-bookworm AS build
 ARG DECREE_TAG

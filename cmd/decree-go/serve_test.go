@@ -3,15 +3,19 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -35,21 +39,26 @@ func freeAddr(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// TestServeUntilSIGTERM runs decree-go on the example config: it listens
-// on DECREE_GO_LISTEN, runs decree under umask 027, and on SIGTERM
-// finishes the in-flight request before it exits 0.
-func TestServeUntilSIGTERM(t *testing.T) {
-	old := syscall.Umask(0o022)
-	defer syscall.Umask(old)
+// projectSocket serves the stub of decree's socket in the project of
+// the config at path.
+func projectSocket(t *testing.T, path string) *decreetest.Socket {
+	t.Helper()
+	return decreetest.ServeSocket(t, filepath.Dir(path))
+}
 
+// TestServeUntilSIGTERM runs decree-go on the example config: it listens
+// on DECREE_GO_LISTEN, queues through decree's socket without running
+// decree, and on SIGTERM finishes the in-flight request before it exits 0.
+func TestServeUntilSIGTERM(t *testing.T) {
 	path, stub := exampleProject(t)
-	stub.SetEmitSleep(t, "1")
+	sock := projectSocket(t, path)
+	sock.SetDelay("emit", time.Second)
 	addr := freeAddr(t)
 	t.Setenv("DECREE_GO_LISTEN", addr)
 
 	exited := make(chan int, 1)
-	var stderr strings.Builder
-	go func() { exited <- run([]string{"-config", path}, &strings.Builder{}, &stderr) }()
+	stderr := &syncBuffer{}
+	go func() { exited <- run([]string{"-config", path}, &strings.Builder{}, stderr) }()
 	waitFor(t, "decree-go to listen", func() bool {
 		resp, err := http.Get("http://" + addr + "/nope")
 		if err != nil {
@@ -58,6 +67,7 @@ func TestServeUntilSIGTERM(t *testing.T) {
 		resp.Body.Close()
 		return resp.StatusCode == http.StatusNotFound
 	})
+	waitFor(t, "the credit watch", func() bool { return sock.Watchers() == 1 })
 
 	status := make(chan int, 1)
 	go func() {
@@ -72,13 +82,13 @@ func TestServeUntilSIGTERM(t *testing.T) {
 		resp.Body.Close()
 		status <- resp.StatusCode
 	}()
-	waitFor(t, "decree emit to start", func() bool { return len(stub.Emits(t)) == 1 })
+	waitFor(t, "the emit to reach decree", func() bool { return len(sock.Requests("emit")) == 1 })
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
 
-	if got := <-status; got != http.StatusCreated {
-		t.Errorf("in-flight request: status %d, want 201", got)
+	if got := <-status; got != http.StatusAccepted {
+		t.Errorf("in-flight request: status %d, want 202", got)
 	}
 	select {
 	case code := <-exited:
@@ -93,7 +103,7 @@ func TestServeUntilSIGTERM(t *testing.T) {
 	}
 
 	logs := stderr.String()
-	for _, want := range []string{`"msg":"route"`, `"route":"/notify/{title}"`, `"msg":"request"`, `"status":201`} {
+	for _, want := range []string{`"msg":"route"`, `"route":"/notify/{title}"`, `"msg":"request"`, `"status":202`, `"msg":"connected to decree's socket"`} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("stderr lacks %s:\n%s", want, logs)
 		}
@@ -103,17 +113,11 @@ func TestServeUntilSIGTERM(t *testing.T) {
 			t.Errorf("stderr contains %q:\n%s", leak, logs)
 		}
 	}
-
-	e := stub.Emits(t)[0]
-	if e.Umask != "0027" {
-		t.Errorf("decree's umask %q, want 0027", e.Umask)
-	}
-	st, err := os.Stat(e.StdinFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mode := st.Mode().Perm(); mode != 0o640 {
-		t.Errorf("a file decree creates has mode %#o, want 0640", mode)
+	// No decree process ran for the request: only validation's.
+	for _, c := range stub.Calls(t) {
+		if !strings.HasSuffix(c, " --version") && !strings.HasSuffix(c, " check --format json") && !strings.Contains(c, " daemon ") {
+			t.Errorf("decree ran: %s", c)
+		}
 	}
 }
 
@@ -231,4 +235,93 @@ func TestAcceptanceOldListenEnvIgnored(t *testing.T) {
 	if !strings.Contains(logs, config.DefaultListen) || strings.Contains(logs, old) {
 		t.Errorf("stderr should name %s and not %s:\n%s", config.DefaultListen, old, logs)
 	}
+}
+
+// TestAcceptanceNoDaemon is the acceptance criterion: with no daemon
+// serving the socket, an emit is a 503 with Retry-After, a read endpoint
+// serves its file, and /healthz after the grace period is unhealthy,
+// naming the socket.
+func TestAcceptanceNoDaemon(t *testing.T) {
+	path, stub := exampleProject(t)
+	t.Setenv(config.DaemonEnv, "false")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, strings.Replace(string(data), "interval: 2s", "interval: 2s\n  grace: 1s", 1))
+	const id = "20261206T000000Z-abcdef"
+	lease := filepath.Join(config.StateDir(filepath.Dir(path), "gpu_lease"), "status", "leases", id+".json")
+	write(t, lease, `{"held":true}`)
+	addr := freeAddr(t)
+	t.Setenv("DECREE_GO_LISTEN", addr)
+
+	exited := make(chan int, 1)
+	stderr := &syncBuffer{}
+	go func() { exited <- run([]string{"-config", path}, &strings.Builder{}, stderr) }()
+	defer func() {
+		syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		select {
+		case <-exited:
+		case <-time.After(10 * time.Second):
+			t.Error("decree-go did not exit after SIGTERM")
+		}
+	}()
+	get := func(method, p, bearer, body string) *http.Response {
+		r, _ := http.NewRequest(method, "http://"+addr+p, strings.NewReader(body))
+		if bearer != "" {
+			r.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			return nil
+		}
+		return resp
+	}
+	waitFor(t, "decree-go to listen", func() bool {
+		resp := get("GET", "/healthz", "", "")
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return resp != nil
+	})
+
+	resp := get("POST", "/notify/backup", strings.Repeat("a", 64), "x")
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Errorf("emit: %d, Retry-After %q; want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+
+	resp = get("GET", "/leases/by-id/"+id, strings.Repeat("r", 40), "")
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(got) != `{"held":true}` {
+		t.Errorf("read: %d %s, want 200 with the file", resp.StatusCode, got)
+	}
+
+	time.Sleep(1100 * time.Millisecond)
+	resp = get("GET", "/healthz", "", "")
+	var health struct {
+		OK     bool `json:"ok"`
+		Socket struct {
+			Path      string `json:"path"`
+			Connected bool   `json:"connected"`
+		} `json:"socket"`
+	}
+	json.NewDecoder(resp.Body).Decode(&health)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || health.OK || health.Socket.Connected || health.Socket.Path != ".decree/daemon.sock" {
+		t.Errorf("/healthz after the grace period: %d %+v; want 503 naming .decree/daemon.sock, not connected", resp.StatusCode, health)
+	}
+	if code := runHealthcheckCode(t, path); code != 1 {
+		t.Errorf("-healthcheck exit %d, want 1", code)
+	}
+	if calls := stub.Calls(t); len(calls) != 2 {
+		t.Errorf("decree calls %q, want only validation's", calls)
+	}
+}
+
+func runHealthcheckCode(t *testing.T, path string) int {
+	t.Helper()
+	return run([]string{"-healthcheck", "-config", path}, &strings.Builder{}, &strings.Builder{})
 }

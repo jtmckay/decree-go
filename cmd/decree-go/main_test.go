@@ -99,6 +99,18 @@ func TestCheckExampleOK(t *testing.T) {
 	}
 }
 
+// TestAcceptanceCheckOldDecree is the acceptance criterion: with decree
+// 0.6.2 on PATH, -check exits 1, naming 0.6.2 and 0.6.3.
+func TestAcceptanceCheckOldDecree(t *testing.T) {
+	path, stub := exampleProject(t)
+	stub.SetVersion(t, "decree 0.6.2")
+	code, out, errOut := runCLI("-check", "-config", path)
+	if code != 1 || !strings.Contains(errOut, "0.6.2") || !strings.Contains(errOut, "0.6.3") {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want 1 naming 0.6.2 and 0.6.3", code, out, errOut)
+	}
+	t.Logf("stderr: %s", errOut)
+}
+
 func TestCheckDefaultConfigPath(t *testing.T) {
 	path, _ := exampleProject(t)
 	wd, err := os.Getwd()
