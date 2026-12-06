@@ -119,3 +119,65 @@ func TestRedactURL(t *testing.T) {
 		t.Errorf("RedactURL = %q", got)
 	}
 }
+
+func TestNATSEgressValid(t *testing.T) {
+	t.Setenv("DECREE_GO_SECRET", goodSecret)
+	c := load(t, newProject(t), decreetest.New(t), `nats:
+  url: nats://127.0.0.1:4222
+  egress: { project: shop, machines: [notify] }
+endpoints:
+  - path: /a
+    message: { machine: notify }
+`)
+	if errs := config.Validate(c, config.Options{}); errs != nil {
+		t.Fatalf("valid egress config rejected:\n%v", errs)
+	}
+	e := c.NATS.Egress
+	if e.Project != "shop" || !slices.Equal(e.Machines, []string{"notify"}) {
+		t.Errorf("egress = %+v", e)
+	}
+	if e.Prefix() != "decree" || e.StreamSubject() != "decree.runs.>" {
+		t.Errorf("Prefix %q, StreamSubject %q; want the default decree", e.Prefix(), e.StreamSubject())
+	}
+	e.SubjectPrefix = "acme.decree"
+	if e.StreamSubject() != "acme.decree.runs.>" {
+		t.Errorf("StreamSubject = %q", e.StreamSubject())
+	}
+}
+
+func TestNATSEgressRules(t *testing.T) {
+	body := func(egress string) string {
+		return "nats: { url: nats://127.0.0.1:4222, egress: " + egress + " }\nendpoints:\n  - path: /a\n    message: { machine: notify }\n"
+	}
+	cases := []struct {
+		name string
+		body string
+		want []want
+	}{
+		{name: "no project", body: body("{ machines: [notify] }"),
+			want: []want{{"", config.RuleNATS, "nats.egress.project is required"}}},
+		{name: "project not a KV key", body: body("{ project: 'my shop' }"),
+			want: []want{{"", config.RuleNATS, `nats.egress.project "my shop"`}}},
+		{name: "project ends with a dot", body: body("{ project: 'shop.' }"),
+			want: []want{{"", config.RuleNATS, `nats.egress.project "shop."`}}},
+		{name: "prefix with a wildcard", body: body("{ project: shop, subject_prefix: 'a.*' }"),
+			want: []want{{"", config.RuleNATS, "nats.egress.subject_prefix holds a wildcard"}}},
+		{name: "prefix with an empty token", body: body("{ project: shop, subject_prefix: 'a..b' }"),
+			want: []want{{"", config.RuleNATS, "nats.egress.subject_prefix has an empty token"}}},
+		{name: "unknown machine", body: body("{ project: shop, machines: [notify, fulfil] }"),
+			want: []want{{"", config.RuleMachine, "nats.egress.machines: machine fulfil: no file"}}},
+		{name: "machine named twice", body: body("{ project: shop, machines: [notify, notify] }"),
+			want: []want{{"", config.RuleNATS, "nats.egress.machines: notify is named twice"}}},
+		{name: "bad machine name", body: body("{ project: shop, machines: ['../x'] }"),
+			want: []want{{"", config.RuleNATS, `nats.egress.machines: "../x" is not a machine name`}}},
+		{name: "no url", body: "nats: { egress: { project: shop } }\nendpoints:\n  - path: /a\n    message: { machine: notify }\n",
+			want: []want{{"", config.RuleNATS, "nats.url is required"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DECREE_GO_SECRET", goodSecret)
+			c := load(t, newProject(t), decreetest.New(t), tc.body)
+			matchErrors(t, config.Validate(c, config.Options{}), tc.want)
+		})
+	}
+}

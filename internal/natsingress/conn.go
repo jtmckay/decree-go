@@ -30,19 +30,24 @@ type connState struct {
 }
 
 func (s *connState) set(connected bool) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	s.connected, s.since = connected, time.Now()
 	s.mu.Unlock()
 }
 
-// options are the nats.Connect options of the nats: block. Credentials
-// come only from the environment.
-func options(c *config.Config, logger *slog.Logger, st *connState) ([]nats.Option, error) {
+// options are the nats.Connect options of the nats: block, with suffix
+// appended to the connection's name. Credentials come only from the
+// environment. st may be nil.
+func options(c *config.Config, logger *slog.Logger, st *connState, suffix string) ([]nats.Option, error) {
 	n := c.NATS
 	name := n.Name
 	if name == "" {
 		name = DefaultName
 	}
+	name += suffix
 	url := config.RedactURL(n.URL)
 	opts := []nats.Option{
 		nats.Name(name),
@@ -106,7 +111,7 @@ func connect(c *config.Config, logger *slog.Logger, st *connState) (*nats.Conn, 
 	if c.NATS == nil {
 		return nil, errors.New("no nats: block")
 	}
-	opts, err := options(c, logger, st)
+	opts, err := options(c, logger, st, "")
 	if err != nil {
 		return nil, err
 	}
@@ -116,6 +121,25 @@ func connect(c *config.Config, logger *slog.Logger, st *connState) (*nats.Conn, 
 	}
 	if nc.IsConnected() {
 		st.set(true) // ConnectHandler logs it
+	}
+	return nc, nil
+}
+
+// Connect opens another connection as the nats: block of c says, its
+// name nats.name (or decree-go) followed by suffix, for a part of
+// decree-go that must not share the ingress's connection. A server that
+// is not up yet is not an error: the connection keeps trying.
+func Connect(c *config.Config, logger *slog.Logger, suffix string) (*nats.Conn, error) {
+	if c.NATS == nil {
+		return nil, errors.New("no nats: block")
+	}
+	opts, err := options(c, logger, nil, suffix)
+	if err != nil {
+		return nil, err
+	}
+	nc, err := nats.Connect(c.NATS.URL, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("connect to NATS at %s: %w", config.RedactURL(c.NATS.URL), err)
 	}
 	return nc, nil
 }

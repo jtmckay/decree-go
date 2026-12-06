@@ -218,12 +218,32 @@ func (l *Live) warnRestartOnly(c *config.Config) {
 		{"project", c.ProjectDir != b.ProjectDir},
 		{"daemon.enabled", c.Daemon.Enabled != b.Daemon.Enabled},
 		{"daemon.interval", c.Daemon.Interval != b.Daemon.Interval},
-		{"nats", !reflect.DeepEqual(c.NATS, b.NATS)},
+		{"nats", !reflect.DeepEqual(natsConn(c.NATS), natsConn(b.NATS))},
+		{"nats.egress", !reflect.DeepEqual(natsEgress(c.NATS), natsEgress(b.NATS))},
 	} {
 		if k.changed {
 			l.Logger.Warn("config key changed; it takes effect only on restart", "key", k.key)
 		}
 	}
+}
+
+// natsConn is the nats: connection block without its egress, nil when
+// absent.
+func natsConn(n *config.NATS) *config.NATS {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	cp.Egress = nil
+	return &cp
+}
+
+// natsEgress is the nats.egress block, nil when absent.
+func natsEgress(n *config.NATS) *config.NATSEgress {
+	if n == nil {
+		return nil
+	}
+	return n.Egress
 }
 
 // fileStamp is what polling compares: a changed modification time or

@@ -6,6 +6,7 @@ decree-go is the HTTP front door of a [decree](https://github.com/jtmckay/decree
 - an endpoint can instead reply to a run waiting in a `reply` state, such as for an approval, through the socket's `reply`;
 - an endpoint can serve files from one machine's `state/` folder over `GET`, read-only ([§14](#14-reading-a-machines-state));
 - an endpoint can instead take its messages from a NATS JetStream durable pull consumer, and emit or reply each through the same socket and credit gate ([§15](#15-nats-ingress));
+- it can publish every run event the daemon's socket streams to NATS JetStream, as CloudEvents, so any service can follow how its runs went ([§16](#16-nats-egress));
 - it keeps `decree daemon` running, so those messages are processed.
 
 It runs no work itself. decree runs the work.
@@ -45,9 +46,9 @@ client --POST /notify/backup--> decree-go --.decree/daemon.sock--> decree daemon
                                     +--- supervises (outside Docker) --+
 ```
 
-decree-go is one static Go binary (Go 1.26 or newer, which `github.com/nats-io/nats.go` needs; `net/http` path patterns came in 1.22). Its dependencies outside the standard library are `gopkg.in/yaml.v3` and, for NATS ingress ([§15](#15-nats-ingress)), `github.com/nats-io/nats.go` (with its `nkeys`); tests also run an in-process `github.com/nats-io/nats-server/v2`. It needs `decree` 0.6.3 or newer (found on `PATH` or at `decree:` in the config): validation runs it ([§3](#3-configuration-decree-goyml) step 7), and, when `daemon.enabled`, decree-go supervises `decree daemon` ([§5](#5-the-daemon)). No request runs `decree`.
+decree-go is one static Go binary (Go 1.26 or newer, which `github.com/nats-io/nats.go` needs; `net/http` path patterns came in 1.22). Its dependencies outside the standard library are `gopkg.in/yaml.v3` and, for NATS ingress and egress ([§15](#15-nats-ingress), [§16](#16-nats-egress)), `github.com/nats-io/nats.go` (with its `nkeys`); tests also run an in-process `github.com/nats-io/nats-server/v2`. It needs `decree` 0.6.3 or newer (found on `PATH` or at `decree:` in the config): validation runs it ([§3](#3-configuration-decree-goyml) step 7), and, when `daemon.enabled`, decree-go supervises `decree daemon` ([§5](#5-the-daemon)). No request runs `decree`.
 
-**The socket.** A running daemon serves `.decree/daemon.sock` (decree's `docs/reference/socket.md`; methods in its `schema/v1/openrpc.json`): JSON-RPC 2.0, one JSON object per line. decree-go keeps one connection to it for every write. When the connection drops, or the daemon is not there yet, it reconnects with backoff (100 ms, doubling to 5 s at most), and after each reconnect it renews its credit watch (`credits.watch` for every machine an `emit` endpoint names, HTTP or NATS, [§4](#4-handling-a-request)); a reload that names other machines renews it at once. A `credits.watch` that fails on a live connection (an error, or no answer in 10 s) is sent again with backoff (100 ms, doubling to 5 s) while the connection stays up; until it succeeds the gate holds no count, so every `emit` is refused, and the socket is connected but not **ready**. While not connected, `emit` and `reply` are `503`s and `/healthz` says so ([§7](#7-health-and-openapi)). The same client, and its credit gate, is the base of every front door decree-go has.
+**The socket.** A running daemon serves `.decree/daemon.sock` (decree's `docs/reference/socket.md`; methods in its `schema/v1/openrpc.json`): JSON-RPC 2.0, one JSON object per line. decree-go keeps one connection to it for every write. When the connection drops, or the daemon is not there yet, it reconnects with backoff (100 ms, doubling to 5 s at most), and after each reconnect it renews its credit watch (`credits.watch` for every machine an `emit` endpoint names, HTTP or NATS, [§4](#4-handling-a-request)); a reload that names other machines renews it at once. A `credits.watch` that fails on a live connection (an error, or no answer in 10 s) is sent again with backoff (100 ms, doubling to 5 s) while the connection stays up; until it succeeds the gate holds no count, so every `emit` is refused, and the socket is connected but not **ready**. While not connected, `emit` and `reply` are `503`s and `/healthz` says so ([§7](#7-health-and-openapi)). The same client, and its credit gate, is the base of every front door decree-go has. NATS egress, which writes nothing, follows decree's events on a connection of its own ([§16](#16-nats-egress)).
 
 decree-go never writes messages or runs anything itself, and writes nothing into `.decree/`: the only file it creates there is its lock, and only while it supervises the daemon ([§5](#5-the-daemon)).
 
@@ -131,6 +132,7 @@ An endpoint may take a `nats:` source in place of `path`; [§15](#15-nats-ingres
 | `limits.*` | as above | Request body cap, and the two rate budgets ([§6](#6-limits)). |
 | `limits.max_in_flight` | `64` | Emits in flight at once for a machine without a `queue` bound, whose credits are `null` ([§4](#4-handling-a-request)). Positive. |
 | `nats.url`, `nats.creds_env` or `nats.nkey_env`, `nats.tls_ca`, `nats.name` | none | The NATS connection of the NATS endpoints ([§15](#15-nats-ingress)); required when one exists. Restart only. |
+| `nats.egress` | none | `{ project, subject_prefix, machines }`: publish run events to JetStream ([§16](#16-nats-egress)). Restart only. |
 | `endpoints[].path` | | `/` followed by literal segments and `{name}` segments. One full segment per parameter. An HTTP endpoint has a `path`; a NATS endpoint has `nats` instead. |
 | `endpoints[].nats` | | `{ stream, consumer, subject, dead_letter }`: the endpoint is a NATS endpoint ([§15](#15-nats-ingress)), without `path`, `secret_env`, `patterns` or `body`. |
 | `endpoints[].action` | `emit` | `emit`: queue a new message through the socket's `emit` ([§4](#4-handling-a-request)); requires `message` and forbids `reply`. `reply`: reply to a run waiting in a `reply` state through the socket's `reply` ([§4](#4-handling-a-request)); requires `reply` and forbids `message`. `read`: serve `GET` and `HEAD` from one machine's `state/` folder, read-only ([§14](#14-reading-a-machines-state)); requires `read` and forbids `message`, `reply` and `body`. decree 0.5's `event` is a config error that names `action: reply`. |
@@ -266,7 +268,7 @@ Serving the document is opt-in because it lists every path.
 - **If the new config is valid,** decree-go swaps the route table atomically: requests in flight finish on the old one. The new table reads every secret again, so a changed `secret_env` takes effect. The daemon is not restarted.
 - **If it is invalid,** decree-go keeps serving the old config, logs every error, and reports it in `/healthz` until a valid config loads.
 - **NATS endpoints** follow a valid reload too: a consumer starts for each added NATS endpoint and stops for each removed one, and changed params and patterns apply without stopping it; one whose `nats` source or `action` changed is stopped and started again ([§15](#15-nats-ingress)).
-- **What reload cannot change:** `listen`, `project`, `daemon.*` and the `nats:` connection block take effect only on restart, and decree-go logs a warning saying so. The environment (§11) is read at startup only.
+- **What reload cannot change:** `listen`, `project`, `daemon.*`, the `nats:` connection block and `nats.egress` take effect only on restart, and decree-go logs a warning naming the key (`nats` or `nats.egress`). The environment (§11) is read at startup only.
 
 ## 9. Logging and tracing
 
@@ -335,6 +337,7 @@ decree-go [-config decree-go.yml] [-check] [-healthcheck]
 - **Read endpoint tests** (`httptest` and temp directories): the listing; a file, with each content type; `HEAD`, `Range`, `If-None-Match` with `304`, and `405` with `Allow`; a 404 for a missing file, a dotfile reached through a symlink, a symlink out of `state/`, and a FIFO; a 400 for a bad segment, a `..` that reaches the endpoint (`..%2f`) and an encoded `%2e%2e`; placeholders; truncation at 1000 entries; the auth and budget order; validation errors; and the OpenAPI document of each form (golden).
 - **Name test:** `TestNoOldName` fails if a file names the project by an old name, outside `.decree/` (whose orders and run history keep it), §13 and the README's note on the old image.
 - **NATS ingress tests** (`internal/natsingress`, and `cmd/decree-go` for shutdown and `-check`) run an in-process `nats-server` with JetStream (`internal/natstest`) and the stub socket, never the network: emits with their idempotency keys acked; two endpoints sharing a machine's 2 credits; `-32001` held with `InProgress`, then acked once the credits rise, or nakked after `AckWait`; `-32602` to `dead_letter` and termed, or termed and logged; a lost ack redelivered and answered as a duplicate; `-32603` and a socket down; replies, and a redelivered reply termed at info; reloads; SIGTERM with emits in flight; and the config rules. A `credits.watch` answered `-32603` is retried without reconnecting, with `/healthz` unhealthy past the grace until it succeeds.
+- **NATS egress tests** (`internal/natsegress`, and `cmd/decree-go` for start and isolation) run an in-process `nats-server` with JetStream and the stub socket, which streams `event` and `events.overflow` notifications, replays from `after`, and answers `truncated`: three events of a run on their subjects in `seq` order, with `Nats-Msg-Id` and the CloudEvents headers; a restart that subscribes from the stored cursor, a consumer seeing each event once; `events.overflow` resubscribing from its cursor; `truncated` logged; `machines` filtering; a socket restart; a publish retried until a stream covers it; no stream at start, a non-zero exit naming the subject; and an HTTP and a NATS emit answered while the egress's NATS connection is blocked (a proxy, `natstest.Proxy`, that stops carrying one client's connection).
 - **The gate** runs `gofmt -l`, `go vet ./...` and `go test -race ./...`.
 
 ## 13. Differences from existential's decree-webhook
@@ -357,6 +360,7 @@ decree-go [-config decree-go.yml] [-check] [-healthcheck]
 | `500 {"error": "could not queue …"}` for anything but decree's exit 1, and no back-pressure | `503` with `Retry-After: 1` for a full queue (`-32001`), an empty credit gate, `-32603`, no connection to the socket, or no answer within 10 s; `400`/`409` for `-32602` as before | Order 12: each says "nothing queued, try again", with credit-based flow control (AMQP prefetch, HTTP/2 `WINDOW_UPDATE`) refusing at once rather than piling work up; `Retry-After` per RFC 9110 §10.2.3. A failure is no longer one exit code for a full disk and a bad param alike. |
 | Named for its HTTP front door: decree-go-rest, image `ghcr.io/jtmckay/decree-go-rest` | decree-go: module `github.com/jtmckay/decree-go`, command and binary `decree-go`, config `decree-go.yml` with `decree-go.schema.json`, environment prefix `DECREE_GO_`, image `ghcr.io/jtmckay/decree-go` | Order 11: NATS and MCP front doors join HTTP (orders 13–16), so "rest" no longer describes it, and the repository is already `jtmckay/decree-go`. A clean break, as order 07's rename was: a `DECREE_GO_REST_*` variable and a `decree-go-rest.yml` are not read, and the old image is no longer published. |
 | HTTP only | NATS ingress: an endpoint with a `nats:` source is a JetStream durable pull consumer, each message emitted or replied through the socket, fetched only when the machine's credits allow and acked once decree answers an id ([§15](#15-nats-ingress)) | Order 13: systems that publish to NATS trigger decree without an HTTP hop, with JetStream's acks, `Nak` and `Term` carrying decree's answers, and the credit gate shared with HTTP. |
+| No way to learn how a run went | NATS egress: every run event the socket streams is published to JetStream, `<prefix>.runs.<machine>.<run>.<type>`, as a CloudEvent, with a cursor in JetStream KV ([§16](#16-nats-egress)) | Order 14: a caller follows its runs without reading `runs/`, and a restart loses and repeats nothing a consumer sees within the duplicate window. |
 | Written for decree 0.4 | decree 0.6.3 or newer: `action: reply` replies through the socket's `reply`; machines are `.decree/machines/<name>/machine.yml`; the example's daemon runs `decree install && decree daemon` | Migration 09 moved from decree 0.5 to 0.6 and follows 0.6's names, without legacy aliases: `decree event` became `decree reply`, a `person` state a `reply` state, and a machine file a directory. So `action: event` is a config error that names `action: reply`. Order 12 requires 0.6.3, whose daemon serves `.decree/daemon.sock`; an older decree fails validation step 7, naming both versions. |
 
 **Kept unchanged:**
@@ -554,3 +558,77 @@ A config with NATS endpoints and no HTTP endpoints is valid, and needs no bearer
 ### Security
 
 decree-go takes no bearer secret for a NATS endpoint: **the NATS account's publish permissions are the only guard on who may send to an ingress or reply subject.** A message on an ingress subject is an instruction to the machine it feeds ([§10](#10-security)), and a reply is often a person's approval. So give the decree-go user subscribe and JetStream API access only for its consumers, and grant publish on each reply subject only to the one service that may answer it; the README shows such a permission block. The credentials come only from the environment (`creds_env` or `nkey_env`), never from the file.
+
+## 16. NATS egress
+
+decree-go has no run-status endpoint. Instead, it can publish every run event to JetStream, so any service can follow runs: a caller that queued a message learns when its run finished, and how. The events come only from decree's socket (`events.subscribe`, decree's `docs/reference/socket.md`), never from reading `runs/`. As a change-data-capture relay does, decree-go keeps a cursor of what JetStream acknowledged, in JetStream KV, so a restart loses nothing; and it gives each message an id JetStream's duplicate window uses, so the events a resubscribe replays are not stored twice.
+
+### Config
+
+```yaml
+nats:
+  url: nats://nats:4222
+  egress:
+    project: shop          # required: the KV key and ce-source
+    subject_prefix: decree # default
+    machines: [fulfil]     # optional; every machine when absent
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `nats.egress.project` | | Required. The project's name: the key of its cursor in the KV bucket and each event's `ce-source`. Letters, digits and `-/_=.`, not opening or closing with `.` (a KV key). |
+| `nats.egress.subject_prefix` | `decree` | The subjects' first tokens. A concrete subject: no wildcard, no empty token. |
+| `nats.egress.machines` | every machine | Publish only the events of runs whose root run's machine is one of these. Each must be a machine of the project (a config error otherwise, as for an endpoint's machine), named once. |
+
+Egress uses the `nats:` block's `url` and credentials. A config may have egress without any NATS endpoint.
+
+### Subjects, headers and payload
+
+- **Subject.** decree-go subscribes with `machines` when it is set, else to every machine's events. Each `event` notification is published to `<subject_prefix>.runs.<machine>.<run>.<event type>`:
+  - `<machine>` is the notification's `machine`, the root run's machine, so a child run's events are under its parent's machine;
+  - `<run>` is the run id with each `.` written as `_`: a run id never holds `_`, so the mapping is reversible, and the id stays one subject token. `20261205T060511.812166Z-611573` is `20261205T060511_812166Z-611573`.
+  - So a service follows one run with `decree.runs.*.<run>.>`, a machine's runs with `decree.runs.fulfil.>`, and every finished run with `decree.runs.*.*.run_finished`.
+- **Headers**, CloudEvents' NATS binding in binary mode:
+  - `Nats-Msg-Id: <run>:<seq>`, the run id unencoded and the event's `seq`;
+  - `ce-specversion: 1.0`, `ce-id: <run>:<seq>`, `ce-source: <project>`, `ce-type: decree.<event type>`, `ce-subject: <run>` (unencoded), `ce-time:` the event's `ts`.
+- **Payload.** The event exactly as decree wrote it to the run's `events.jsonl`, one JSON object (decree's `schema/v1/events.schema.json`).
+- An event that cannot be published (no `seq` or `ts`, a run, machine or type that cannot be a subject token, or too large for the server) is logged as an error and skipped.
+
+### Stream
+
+decree-go does not create the stream: its retention, limits, replicas and duplicate window are the operator's. At start, decree-go waits for NATS (at most 10 s) and fails, naming the subject, when no stream's subjects cover `<subject_prefix>.runs.>` (a stream of `decree.runs.>`, `decree.>` or `>` covers it; one of `decree.runs.fulfil.>` does not); it fails too when NATS cannot be reached in that time, since it cannot check. Either is a non-zero exit before decree-go listens.
+
+### Cursor
+
+- Events are published one at a time, in the order the socket sends them, so each run's events reach the stream in `seq` order. A publish is tried again with backoff (100 ms, doubling to 5 s) until JetStream acknowledges it; the next event waits.
+- Once JetStream acknowledges a publish, that event's cursor is the latest. Before the first event, the first subscribe's result is the cursor.
+- The cursor is stored in the KV bucket `DECREE_GO_CURSORS` (created if missing: it is decree-go's own state, not the operator's) under the key `<project>`, at most once a second when it changed, and on shutdown.
+- On start, and on every reconnect to the socket (with backoff, 100 ms doubling to 5 s), decree-go subscribes with `after` set to the stored cursor; with none stored, without `after`, from now.
+
+### Guarantees
+
+- **At least once.** decree replays every event from the cursor on, and the cursor never passes an event JetStream has not acknowledged, so no event is lost while decree keeps its run. A replay repeats events near the cursor, and a crash repeats those published after the last store.
+- **Once, within the duplicate window.** JetStream drops a message whose `Nats-Msg-Id` it stored within the stream's duplicate window (`duplicate_window`, 2 minutes by default), so a consumer sees each event once when the repeat comes within it. A repeat after it (decree-go down for longer, then replaying) is stored again: **a consumer that must see each event once dedupes by `ce-id`**.
+- **Order.** Each run's events in `seq` order; different runs interleave as decree sent them.
+
+### Recovery
+
+- **Overflow.** A subscription that falls more than 1024 notifications behind (a slow or unreachable NATS) gets `events.overflow { cursor }`, and ends. Every event before it was published, so its cursor becomes decree-go's, and decree-go subscribes again from it at once, on a new connection; the replay sends the rest.
+- **Truncated.** When the subscribe's result says `truncated: true`, pruning removed events past the cursor before they were published: decree-go logs a warning that events may be missing, and goes on.
+
+### Isolation
+
+Egress uses its own connection to decree's socket and its own NATS connection, named `<nats.name>-egress` (`decree-go-egress` by default), so a slow or broken egress never delays ingress or HTTP: while its publishes wait, the socket's other connection, the credit gate, the NATS endpoints and HTTP answer as usual, and the daemon buffers its events until the overflow.
+
+### Reload and shutdown
+
+- `nats.egress` applies only on restart, with a warning naming `nats.egress`, as for `listen`.
+- On SIGTERM or SIGINT egress stops publishing (an event whose publish was not acknowledged is replayed after the restart), stores the cursor, and closes its NATS connection.
+
+### Logs
+
+Records carry `"component": "nats_egress"`: each subscribe with its `after` and the result's cursor, a failed publish (once until one succeeds) with the subject, an overflow, a truncated replay, a failed store, and the connection's changes, with the URL's user info left out.
+
+### Security
+
+The egress's NATS user publishes to `<subject_prefix>.runs.>` and reads and writes the `DECREE_GO_CURSORS` bucket (`$KV.DECREE_GO_CURSORS.>` and the JetStream API for it, and creating it once). An event holds what the run's scripts and decisions put in it (states, events, notes, a model's reasons): grant subscribe on `<subject_prefix>.runs.>` only to services trusted with the project's run history.

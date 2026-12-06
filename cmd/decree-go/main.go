@@ -20,6 +20,7 @@ import (
 	"github.com/jtmckay/decree-go/internal/config"
 	"github.com/jtmckay/decree-go/internal/daemon"
 	"github.com/jtmckay/decree-go/internal/decreesock"
+	"github.com/jtmckay/decree-go/internal/natsegress"
 	"github.com/jtmckay/decree-go/internal/natsingress"
 	"github.com/jtmckay/decree-go/internal/server"
 )
@@ -212,6 +213,27 @@ func runServe(path string, stderr io.Writer) int {
 		ingress.Stop(sctx)
 	}()
 
+	// NATS egress publishes decree's run events on its own socket and
+	// NATS connections, so it never delays ingress or HTTP (SPEC.md §16).
+	// It fails the start when no stream covers its subjects.
+	egressDone := make(chan struct{})
+	if c.NATS != nil && c.NATS.Egress != nil {
+		eg, err := natsegress.New(ctx, c, decreesock.Path(c.ProjectDir), slog.Default())
+		if err != nil {
+			fmt.Fprintf(stderr, "decree-go: %v\n", err)
+			stop()
+			<-ingressDone
+			return 1
+		}
+		go func() {
+			defer close(egressDone)
+			eg.Run(ctx) // stores the cursor a last time when ctx is done
+			eg.Close()
+		}()
+	} else {
+		close(egressDone)
+	}
+
 	// The daemon starts after validation and before listening.
 	var sup *daemon.Supervisor
 	if c.Daemon.Enabled {
@@ -228,8 +250,9 @@ func runServe(path string, stderr io.Writer) int {
 		slog.Info("daemon disabled")
 	}
 	code := listenAndServe(ctx, c, live, stderr)
-	stop() // ends the ingress too when listening failed
+	stop() // ends the ingress and egress too when listening failed
 	<-ingressDone
+	<-egressDone
 	if sup != nil {
 		sup.Stop()
 	}

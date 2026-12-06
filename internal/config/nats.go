@@ -96,6 +96,50 @@ func (v *validator) natsConfig() {
 			v.add("", RuleNATS, "nats.tls_ca: %v", err)
 		}
 	}
+	if n.Egress != nil {
+		v.natsEgress(n.Egress)
+	}
+}
+
+// kvKeyRE is a JetStream KV key: letters, digits and -/_=., not opening
+// or closing with '.'.
+var kvKeyRE = regexp.MustCompile(`^[-/_=a-zA-Z0-9]([-/_=.a-zA-Z0-9]*[-/_=a-zA-Z0-9])?$`)
+
+// natsEgress checks the nats.egress block (SPEC.md §16).
+func (v *validator) natsEgress(e *NATSEgress) {
+	switch {
+	case e.Project == "":
+		v.add("", RuleNATS, "nats.egress.project is required")
+	case !kvKeyRE.MatchString(e.Project):
+		v.add("", RuleNATS, "nats.egress.project %q must be letters, digits and -/_=. (not first or last), a JetStream KV key", e.Project)
+	}
+	if e.SubjectPrefix != "" {
+		if p := subjectProblem(e.SubjectPrefix, true); p != "" {
+			v.add("", RuleNATS, "nats.egress.subject_prefix %s", p)
+		}
+	}
+	seen := map[string]bool{}
+	for _, m := range e.Machines {
+		if seen[m] {
+			v.add("", RuleNATS, "nats.egress.machines: %s is named twice", m)
+			continue
+		}
+		seen[m] = true
+		if m == "" || strings.ContainsAny(m, `/\{}`) || strings.HasPrefix(m, ".") {
+			v.add("", RuleNATS, "nats.egress.machines: %q is not a machine name", m)
+			continue
+		}
+		md, ok := v.machines[m]
+		if !ok {
+			md = loadMachine(v.c.ProjectDir, m)
+			v.machines[m] = md
+		}
+		if md.err != "" {
+			// A machine the project lacks: the socket would refuse the
+			// subscribe.
+			v.add("", md.rule, "nats.egress.machines: %s", md.err)
+		}
+	}
 }
 
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

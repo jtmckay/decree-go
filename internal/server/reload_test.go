@@ -385,3 +385,36 @@ func TestReloadKeepsOpenAPISwitch(t *testing.T) {
 		}
 	}
 }
+
+// TestReloadEgressRestartOnly: against the startup config, a change to
+// nats.egress alone warns for nats.egress, not for the nats: connection;
+// a change to the connection alone warns for nats.
+func TestReloadEgressRestartOnly(t *testing.T) {
+	const boot = "nats: { url: nats://127.0.0.1:4222, egress: { project: shop } }\n"
+	f := newFixture(t, boot+exampleConfig(t))
+	logs := captureLogs(f.srv)
+	l := f.live(t)
+	seen := 0
+	for _, step := range []struct{ nats, want string }{
+		{"nats: { url: nats://127.0.0.1:4222, egress: { project: shop, machines: [notify] } }\n", "nats.egress"},
+		{"nats: { url: nats://127.0.0.1:4223, egress: { project: shop } }\n", "nats"},
+		{"nats: { url: nats://127.0.0.1:4222 }\n", "nats.egress"},
+		{boot, ""},
+	} {
+		write(t, f.path, step.nats+exampleConfig(t))
+		if err := l.Reload(); err != nil {
+			t.Fatal(err)
+		}
+		recs := logs.records(t)
+		var warned []string
+		for _, m := range recs[seen:] {
+			if m["level"] == "WARN" {
+				warned = append(warned, fmt.Sprint(m["key"]))
+			}
+		}
+		seen = len(recs)
+		if got := strings.Join(warned, " "); got != step.want {
+			t.Errorf("%q: warnings for %q, want %q", step.nats, got, step.want)
+		}
+	}
+}

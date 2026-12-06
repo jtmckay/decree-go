@@ -95,7 +95,7 @@
       "required": [
         "url"
       ],
-      "description": "The one NATS connection every NATS endpoint fetches through (SPEC.md §15). Required when an endpoint has a `nats:` source. Takes effect only on restart: a reload that changes it logs a warning.",
+      "description": "The one NATS connection every NATS endpoint fetches through (SPEC.md §15), and the settings of NATS egress, which opens its own (SPEC.md §16). Required when an endpoint has a `nats:` source. Takes effect only on restart: a reload that changes it logs a warning.",
       "properties": {
         "url": {
           "type": "string",
@@ -123,6 +123,39 @@
           "minLength": 1,
           "default": "decree-go",
           "description": "The connection's name, as the server shows it."
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "project"
+          ],
+          "description": "Publishes every run event of decree's socket to JetStream, on <subject_prefix>.runs.<machine>.<run>.<type>, on its own socket and NATS connections (SPEC.md §16). A stream covering <subject_prefix>.runs.> must exist. Takes effect only on restart: a reload that changes it logs a warning.",
+          "properties": {
+            "project": {
+              "type": "string",
+              "pattern": "^[-/_=a-zA-Z0-9]([-/_=.a-zA-Z0-9]*[-/_=a-zA-Z0-9])?$",
+              "description": "The project's name: the key of its cursor in the KV bucket DECREE_GO_CURSORS, and each event's ce-source.",
+              "examples": [
+                "shop"
+              ]
+            },
+            "subject_prefix": {
+              "type": "string",
+              "pattern": "^[^\\s.*>]+(\\.[^\\s.*>]+)*$",
+              "default": "decree",
+              "description": "The subjects' first tokens: <subject_prefix>.runs.<machine>.<run>.<type>. A concrete subject: no wildcard."
+            },
+            "machines": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true,
+              "description": "Publish only the events of runs whose root run's machine is one of these, each a machine of the project; every machine when absent."
+            }
+          }
         }
       },
       "not": {

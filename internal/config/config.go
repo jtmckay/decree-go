@@ -101,6 +101,39 @@ type NATS struct {
 	TLSCA string `yaml:"tls_ca"`
 	// Name is the connection's name, as the server shows it.
 	Name string `yaml:"name"`
+	// Egress publishes the daemon's run events to JetStream (SPEC.md
+	// §16); nil when the key is absent. It takes effect only on restart.
+	Egress *NATSEgress `yaml:"egress"`
+}
+
+// DefaultEgressSubjectPrefix is nats.egress.subject_prefix's default.
+const DefaultEgressSubjectPrefix = "decree"
+
+// NATSEgress publishes every run event the daemon's socket streams to
+// JetStream, on its own socket and NATS connections (SPEC.md §16).
+type NATSEgress struct {
+	// Project names the project: the key of its cursor in the KV bucket,
+	// and each event's ce-source.
+	Project string `yaml:"project"`
+	// SubjectPrefix opens every subject: <prefix>.runs.<machine>.<run>.<type>.
+	SubjectPrefix string `yaml:"subject_prefix"`
+	// Machines limits the events to runs whose root run's machine is one
+	// of them; every machine when empty.
+	Machines []string `yaml:"machines"`
+}
+
+// Prefix is subject_prefix, or its default.
+func (e *NATSEgress) Prefix() string {
+	if e.SubjectPrefix == "" {
+		return DefaultEgressSubjectPrefix
+	}
+	return e.SubjectPrefix
+}
+
+// StreamSubject is the subjects a stream must cover for the egress:
+// <prefix>.runs.>.
+func (e *NATSEgress) StreamSubject() string {
+	return e.Prefix() + ".runs.>"
 }
 
 // NATSSource is where a NATS endpoint takes its messages: a durable pull

@@ -14,9 +14,10 @@ import (
 
 // Socket is a stub of decree 0.6.3's daemon socket (decree's
 // docs/reference/socket.md) on <project>/.decree/daemon.sock: JSON-RPC 2.0,
-// one object per line. It answers emit, reply, credits and credits.watch
-// as decree does, records every request, and lets a test make it answer
-// an error, a duplicate, or send a credits notification.
+// one object per line. It answers emit, reply, credits, credits.watch and
+// events.subscribe as decree does, records every request, and lets a test
+// make it answer an error, a duplicate, or send a credits, event or
+// events.overflow notification.
 type Socket struct {
 	// Path is the socket.
 	Path string
@@ -38,6 +39,21 @@ type Socket struct {
 	requests []Request
 	n        int
 	closed   bool
+	// events are every event sent, in order, for replay; truncated makes
+	// the next subscribe with after answer truncated: true; cursorN
+	// numbers the cursors.
+	events    []StubEvent
+	truncated bool
+	cursorN   int
+}
+
+// StubEvent is one event the stub streamed: an `event` notification's
+// params.
+type StubEvent struct {
+	Cursor  string          `json:"cursor"`
+	Run     string          `json:"run"`
+	Machine string          `json:"machine"`
+	Event   json.RawMessage `json:"event"`
 }
 
 // Request is one request the socket received.
@@ -73,6 +89,9 @@ type sockConn struct {
 	// watch are the machines it watches: nil before credits.watch, empty
 	// for every machine.
 	watch map[string]bool
+	// events are the machines its event subscription keeps: nil with no
+	// subscription, empty for every machine.
+	events map[string]bool
 }
 
 // ServeSocket serves the stub socket in projectDir's .decree/ until the
@@ -356,6 +375,9 @@ func (s *Socket) serve(c *sockConn) {
 		if len(req.ID) > 0 {
 			c.send(resp)
 		}
+		if req.Method == "events.subscribe" && rerr == nil {
+			s.replay(c, req.Params)
+		}
 		if changed != "" {
 			s.notify([]string{changed})
 		}
@@ -454,6 +476,138 @@ func (s *Socket) answer(c *sockConn, method string, raw json.RawMessage) (any, *
 		return map[string]any{"machines": out}, nil, ""
 	case "wake":
 		return map[string]any{}, nil, ""
+	case "events.subscribe":
+		var p struct {
+			After    *string  `json:"after"`
+			Machines []string `json:"machines"`
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, invalid("%v", err), ""
+			}
+		}
+		filter := map[string]bool{}
+		for _, m := range p.Machines {
+			if s.machines != nil && !s.machines[m] {
+				return nil, invalid("unknown machine `%s`", m), ""
+			}
+			filter[m] = true
+		}
+		c.events = filter
+		res := map[string]any{"cursor": s.cursorNow()}
+		if p.After != nil {
+			res["cursor"] = *p.After
+			if s.truncated {
+				res["truncated"] = true
+				s.truncated = false
+			}
+		}
+		return res, nil, ""
 	}
 	return nil, &RPCError{Code: -32601, Message: "Method not found"}, ""
+}
+
+// cursorNow is the position now: the last event's cursor, or one before
+// every event. s.mu is held.
+func (s *Socket) cursorNow() string {
+	if len(s.events) == 0 {
+		return cursorAt(0)
+	}
+	return s.events[len(s.events)-1].Cursor
+}
+
+// cursorAt is the n-th cursor: fixed width, so they sort as strings.
+func cursorAt(n int) string {
+	return fmt.Sprintf("2026-12-05T08:07:40.%06dZ", n)
+}
+
+// replay sends c, after its subscribe's result, every event at or after
+// the subscribe's `after` (repeating the one at the cursor, as decree's
+// at-least-once replay may) that its machines keep.
+func (s *Socket) replay(c *sockConn, raw json.RawMessage) {
+	var p struct {
+		After *string `json:"after"`
+	}
+	json.Unmarshal(raw, &p)
+	if p.After == nil {
+		return
+	}
+	s.mu.Lock()
+	var out []StubEvent
+	filter := c.events
+	for _, e := range s.events {
+		if e.Cursor >= *p.After && (len(filter) == 0 || filter[e.Machine]) {
+			out = append(out, e)
+		}
+	}
+	s.mu.Unlock()
+	for _, e := range out {
+		c.send(map[string]any{"jsonrpc": "2.0", "method": "event", "params": e})
+	}
+}
+
+// SendEvent streams one event of run, whose root run's machine is
+// machine, to every subscriber whose machines keep it, with the next
+// cursor, and keeps it for replay. event is the line as decree writes it.
+func (s *Socket) SendEvent(machine, run string, event string) StubEvent {
+	s.mu.Lock()
+	s.cursorN++
+	e := StubEvent{Cursor: cursorAt(s.cursorN), Run: run, Machine: machine, Event: json.RawMessage(event)}
+	s.events = append(s.events, e)
+	var subs []*sockConn
+	for c := range s.conns {
+		if c.events != nil && (len(c.events) == 0 || c.events[machine]) {
+			subs = append(subs, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range subs {
+		c.send(map[string]any{"jsonrpc": "2.0", "method": "event", "params": e})
+	}
+	return e
+}
+
+// EventLine is a run's event line as decree writes it: seq, type and ts as
+// given.
+func EventLine(run, machine string, seq int, typ, ts string) string {
+	return fmt.Sprintf(`{"v":1,"seq":%d,"ts":%q,"type":%q,"run_id":%q,"machine":%q,"trigger":"emit","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"}`, seq, ts, typ, run, machine)
+}
+
+// SendOverflow sends every subscriber events.overflow with cursor, and
+// ends its subscription, as decree does for a client that fell behind.
+func (s *Socket) SendOverflow(cursor string) {
+	s.mu.Lock()
+	var subs []*sockConn
+	for c := range s.conns {
+		if c.events != nil {
+			subs = append(subs, c)
+			c.events = nil
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range subs {
+		c.send(map[string]any{"jsonrpc": "2.0", "method": "events.overflow", "params": map[string]any{"cursor": cursor}})
+	}
+}
+
+// Truncate makes the next events.subscribe with `after` answer
+// "truncated": true, as decree does when pruning removed events past the
+// cursor.
+func (s *Socket) Truncate() {
+	s.mu.Lock()
+	s.truncated = true
+	s.mu.Unlock()
+}
+
+// Subscribers is how many connections hold an event subscription.
+func (s *Socket) Subscribers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for c := range s.conns {
+		if c.events != nil {
+			n++
+		}
+	}
+	return n
 }

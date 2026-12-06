@@ -94,6 +94,8 @@ func TestSchemaRejects(t *testing.T) {
 		natsBlock + "endpoints: [{ nats: { stream: S, consumer: c, subject: 'o.*.c', dead_letter: o.dead }, action: emit, message: { machine: m, params: { r: { from: subject_token, index: 1, pattern: '[a-z]+' }, n: 2 } } }]\n",
 		natsBlock + "endpoints: [{ nats: { stream: S, consumer: c, subject: decree.reply.deploy }, action: reply }]\n",
 		"nats: { url: 'nats://n:4222', creds_env: NATS_CREDS, tls_ca: ca.pem, name: api }\nendpoints: [{ nats: { stream: S, consumer: c, subject: o }, message: { machine: m } }]\n",
+		"nats: { url: 'nats://n:4222', egress: { project: shop } }\n" + ok,
+		"nats: { url: 'nats://n:4222', egress: { project: acme/shop.eu, subject_prefix: acme.decree, machines: [fulfil, notify] } }\n" + ok,
 	} {
 		if err := s.Validate(yamlInstance(t, src)); err != nil {
 			t.Fatalf("valid config rejected: %v\n%s", err, src)
@@ -150,6 +152,11 @@ func TestSchemaRejects(t *testing.T) {
 		"nats token no pattern":    natsBlock + "endpoints: [{ nats: { stream: S, consumer: c, subject: 'o.*' }, message: { machine: m, params: { r: { from: subject_token, index: 1 } } } }]\n",
 		"nats token bad from":      natsBlock + "endpoints: [{ nats: { stream: S, consumer: c, subject: 'o.*' }, message: { machine: m, params: { r: { from: header, index: 1, pattern: x } } } }]\n",
 		"nats bad stream":          natsBlock + "endpoints: [{ nats: { stream: a.b, consumer: c, subject: o }, message: { machine: m } }]\n",
+		"egress no project":        "nats: { url: 'nats://n:1', egress: { machines: [m] } }\n" + ok,
+		"egress bad project":       "nats: { url: 'nats://n:1', egress: { project: 'my shop' } }\n" + ok,
+		"egress unknown key":       "nats: { url: 'nats://n:1', egress: { project: shop, stream: RUNS } }\n" + ok,
+		"egress wildcard prefix":   "nats: { url: 'nats://n:1', egress: { project: shop, subject_prefix: 'a.*' } }\n" + ok,
+		"egress machine twice":     "nats: { url: 'nats://n:1', egress: { project: shop, machines: [m, m] } }\n" + ok,
 		"nats wildcard deadletter": natsBlock + "endpoints: [{ nats: { stream: S, consumer: c, subject: o, dead_letter: 'd.*' }, message: { machine: m } }]\n",
 	} {
 		if err := s.Validate(yamlInstance(t, src)); err == nil {

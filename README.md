@@ -175,6 +175,51 @@ authorization {
 }
 ```
 
+## NATS egress
+
+decree-go has no run-status endpoint; instead it can publish every run event to JetStream, so any service can follow runs ([SPEC.md §16](SPEC.md#16-nats-egress)). It follows the daemon's event stream on its own socket connection, and publishes on its own NATS connection, so a slow NATS never delays HTTP or the NATS endpoints:
+
+```yaml
+nats:
+  url: nats://nats:4222
+  egress:
+    project: shop          # required: the KV key of its cursor, and each event's ce-source
+    subject_prefix: decree # default
+    machines: [fulfil]     # optional; every machine when absent
+```
+
+Each event goes to `<subject_prefix>.runs.<machine>.<run>.<type>`, the run id with each `.` written as `_` (`decree.runs.fulfil.20261205T060511_812166Z-611573.run_finished`), with `Nats-Msg-Id` and `ce-id` `<run>:<seq>`, `ce-source` the project, `ce-type` `decree.<type>`, `ce-subject` the run id, `ce-time` the event's `ts`, and the event exactly as decree wrote it as the payload.
+
+decree-go does not create the stream, and will not start without one covering `<subject_prefix>.runs.>`. With the [`nats` CLI](https://github.com/nats-io/natscli):
+
+```sh
+nats stream add DECREE_RUNS \
+  --subjects 'decree.runs.>' \
+  --storage file --retention limits --discard old \
+  --max-age 7d --dupe-window 2m \
+  --replicas 1 --defaults
+```
+
+or, as a stream definition (`nats stream add --config decree-runs.json`):
+
+```json
+{
+  "name": "DECREE_RUNS",
+  "subjects": ["decree.runs.>"],
+  "retention": "limits",
+  "storage": "file",
+  "discard": "old",
+  "max_age": 604800000000000,
+  "duplicate_window": 120000000000,
+  "num_replicas": 1
+}
+```
+
+- **Restarts lose nothing.** The cursor of the last event JetStream acknowledged is stored in the KV bucket `DECREE_GO_CURSORS` (created if missing) under `project`, at most once a second and on shutdown; on start decree-go subscribes from it, and decree replays the rest.
+- **Each event once, within the duplicate window.** A replay repeats events near the cursor, and JetStream drops a repeated `Nats-Msg-Id` within the stream's `duplicate_window` (2 minutes by default). After a longer outage a repeat is stored again, so a consumer that must see each event once dedupes by `ce-id`.
+- **Falling behind.** When decree-go falls more than 1024 events behind, decree ends the stream with `events.overflow`, and decree-go subscribes again from its cursor. When pruning removed events before they were published, it logs a warning.
+- `nats.egress` takes effect only on restart.
+
 ## Environment
 
 | Variable | Default | Meaning |
