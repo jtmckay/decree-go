@@ -14,7 +14,7 @@ import (
 // getOpenAPI requests GET /openapi.json from h, with no secret.
 func getOpenAPI(t *testing.T, h http.Handler) (raw string, doc map[string]any) {
 	t.Helper()
-	hr := httptest.NewRequest(http.MethodGet, "http://decree-go-rest.test/openapi.json", nil)
+	hr := httptest.NewRequest(http.MethodGet, "http://decree-go.test/openapi.json", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, hr)
 	if rec.Code != http.StatusOK {
@@ -68,6 +68,7 @@ func TestOpenAPIShape(t *testing.T) {
 		{"/comfy/{type}/{name}", "post", map[string]string{"type": "^(?:[a-z0-9-]+)$", "name": "^(?:[A-Za-z0-9_.-]+)$"}, true, "required"},
 		{"/approve/{wait_id}", "post", map[string]string{"wait_id": "^(?:[A-Za-z0-9._-]{1,128})$"}, true, "optional"},
 		{"/leases/by-id/{id}", "get", map[string]string{"id": "^(?:[0-9TZ.-]+-[a-f0-9]{6})$"}, true, ""},
+		{"/runs/{id}", "get", map[string]string{"id": `^(?:[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{6})$`}, true, ""},
 		{"/openapi.json", "get", map[string]string{}, false, ""},
 		{"/healthz", "get", map[string]string{}, false, ""},
 	}
@@ -92,6 +93,9 @@ func TestOpenAPIShape(t *testing.T) {
 		for _, p := range params {
 			p := p.(map[string]any)
 			schema := p["schema"].(map[string]any)
+			if p["in"] == "header" && p["name"] == "Idempotency-Key" && w.method == "post" {
+				continue
+			}
 			if p["in"] != "path" || p["required"] != true || schema["type"] != "string" {
 				t.Errorf("%s: parameter %v", w.path, p)
 			}
@@ -135,8 +139,8 @@ func TestOpenAPIOff(t *testing.T) {
 			t.Errorf("request %d: not the unknown-path 404", i+1)
 		}
 	}
-	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusCreated {
-		t.Errorf("an endpoint: status %d, want 201", rec.Code)
+	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusAccepted {
+		t.Errorf("an endpoint: status %d, want 202", rec.Code)
 	}
 }
 
@@ -148,10 +152,10 @@ func TestOpenAPIDescribesActions(t *testing.T) {
 	_, doc := getOpenAPI(t, f.srv)
 	emit := field(t, doc, "paths./notify/{title}.post").(map[string]any)
 	replyOp := field(t, doc, "paths./approve/{wait_id}.post").(map[string]any)
-	if d := emit["description"].(string); !strings.Contains(d, "decree emit --machine notify") {
+	if d := emit["description"].(string); !strings.Contains(d, "emit for machine notify") {
 		t.Errorf("emit description %q", d)
 	}
-	if d := replyOp["description"].(string); !strings.Contains(d, "decree reply {{wait_id}} approve [-m=<note>] --format json") {
+	if d := replyOp["description"].(string); !strings.Contains(d, "a reply to {{wait_id}} with event approve") {
 		t.Errorf("reply description %q", d)
 	}
 	codes := func(op map[string]any) string {
@@ -162,18 +166,31 @@ func TestOpenAPIDescribesActions(t *testing.T) {
 		sort.Strings(out)
 		return strings.Join(out, " ")
 	}
-	if got := codes(emit); got != "201 400 401 413 429 500" {
+	if got := codes(emit); got != "202 400 401 413 429 503" {
 		t.Errorf("emit responses %s", got)
 	}
-	if got := codes(replyOp); got != "201 400 401 409 413 429 500" {
+	if got := codes(replyOp); got != "202 400 401 409 413 429 503" {
 		t.Errorf("reply responses %s", got)
 	}
-	if ref := field(t, replyOp, "responses.201.content.application/json.schema.$ref"); ref != "#/components/schemas/Reply" {
-		t.Errorf("reply 201 schema %v", ref)
+	if ref := field(t, replyOp, "responses.202.content.application/json.schema.$ref"); ref != "#/components/schemas/Reply" {
+		t.Errorf("reply 202 schema %v", ref)
 	}
 	reply := field(t, doc, "components.schemas.Reply.required").([]any)
-	if fmt.Sprint(reply) != "[id path to event]" {
+	if fmt.Sprint(reply) != "[id to event]" {
 		t.Errorf("Reply requires %v", reply)
+	}
+	message := field(t, doc, "components.schemas.Message.required").([]any)
+	if fmt.Sprint(message) != "[id machine]" {
+		t.Errorf("Message requires %v", message)
+	}
+	for _, op := range []map[string]any{emit, replyOp} {
+		if _, ok := field(t, op, "responses.503.headers").(map[string]any)["Retry-After"]; !ok {
+			t.Errorf("a 503 without Retry-After")
+		}
+	}
+	ps := field(t, emit, "parameters").([]any)
+	if name := ps[len(ps)-1].(map[string]any)["name"]; name != "Idempotency-Key" {
+		t.Errorf("emit parameters %v", ps)
 	}
 }
 
@@ -187,7 +204,7 @@ func TestOpenAPIMethodsAndBudgets(t *testing.T) {
 	if rec := f.do(t, req{method: "HEAD", path: "/openapi.json"}); rec.Code != http.StatusOK {
 		t.Errorf("HEAD: status %d, want 200", rec.Code)
 	}
-	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusCreated {
+	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusAccepted {
 		t.Errorf("rate_max spent by /openapi.json: status %d", rec.Code)
 	}
 	rec := f.do(t, req{path: "/openapi.json"})

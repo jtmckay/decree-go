@@ -3,9 +3,12 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
 // replyConfig has an emit endpoint and reply endpoints: /approve/{wait_id}
@@ -16,7 +19,7 @@ const replyConfig = `endpoints:
     message: { machine: notify }
   - path: /approve/{wait_id}
     action: reply
-    secret_env: DECREE_GO_REST_APPROVE_SECRET
+    secret_env: DECREE_GO_APPROVE_SECRET
     patterns: { wait_id: '[A-Za-z0-9._-]{1,128}' }
     body: optional
     reply:
@@ -32,26 +35,25 @@ const replyConfig = `endpoints:
     reply: { to: '{{w}}', event: approve }
 `
 
-// TestReplyArgv: a reply endpoint runs decree reply <to> <event>, with
-// the note as one argv entry, -m=<body>, unchanged, and no -m for an
-// empty body. Nothing goes to stdin.
-func TestReplyArgv(t *testing.T) {
+// TestReplyParams: a reply endpoint sends decree's socket reply { to,
+// event, note }, the note the body unchanged, and no note for an empty
+// body.
+func TestReplyParams(t *testing.T) {
 	const waitID = "20261005T043125Z-0a1b2c.w3"
 	cases := []struct {
 		name string
 		req  req
-		want []string
+		want string
 	}{
-		{"no note", req{path: "/approve/" + waitID}, []string{"reply", waitID, "approve", "--format", "json"}},
-		{"note", req{path: "/approve/" + waitID, body: "looks good"}, []string{"reply", waitID, "approve", "-m=looks good", "--format", "json"}},
-		{"starts with -", req{path: "/approve/w", body: "-x note"}, []string{"reply", "w", "approve", "-m=-x note", "--format", "json"}},
-		{"an option", req{path: "/approve/w", body: "--format"}, []string{"reply", "w", "approve", "-m=--format", "--format", "json"}},
-		{"=", req{path: "/approve/w", body: "=x"}, []string{"reply", "w", "approve", "-m==x", "--format", "json"}},
-		{"no newline added", req{path: "/approve/w", body: "two\nlines"}, []string{"reply", "w", "approve", "-m=two\nlines", "--format", "json"}},
-		{"trailing newline kept", req{path: "/approve/w", body: "line\n"}, []string{"reply", "w", "approve", "-m=line\n", "--format", "json"}},
-		{"whitespace is a note", req{path: "/approve/w", body: " "}, []string{"reply", "w", "approve", "-m= ", "--format", "json"}},
-		{"event from the path", req{path: "/reply/r.w1/reject", bearer: secret}, []string{"reply", "r.w1", "reject", "--format", "json"}},
-		{"trailing slash", req{path: "/approve/w/"}, []string{"reply", "w", "approve", "--format", "json"}},
+		{"no note", req{path: "/approve/" + waitID}, `{"to":"` + waitID + `","event":"approve"}`},
+		{"note", req{path: "/approve/" + waitID, body: "looks good"}, `{"to":"` + waitID + `","event":"approve","note":"looks good"}`},
+		{"starts with -", req{path: "/approve/w", body: "-x note"}, `{"to":"w","event":"approve","note":"-x note"}`},
+		{"no newline added", req{path: "/approve/w", body: "two\nlines"}, `{"to":"w","event":"approve","note":"two\nlines"}`},
+		{"trailing newline kept", req{path: "/approve/w", body: "line\n"}, `{"to":"w","event":"approve","note":"line\n"}`},
+		{"whitespace is a note", req{path: "/approve/w", body: " "}, `{"to":"w","event":"approve","note":" "}`},
+		{"NUL", req{path: "/approve/w", body: "a\x00b"}, `{"to":"w","event":"approve","note":"a\u0000b"}`},
+		{"event from the path", req{path: "/reply/r.w1/reject", bearer: secret}, `{"to":"r.w1","event":"reject"}`},
+		{"trailing slash", req{path: "/approve/w/"}, `{"to":"w","event":"approve"}`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -59,58 +61,57 @@ func TestReplyArgv(t *testing.T) {
 			if c.req.bearer == "" {
 				c.req.bearer = approveSecret
 			}
-			rec := f.do(t, c.req)
-			if rec.Code != http.StatusCreated {
-				t.Fatalf("status %d, body %s; want 201", rec.Code, rec.Body)
+			accepted(t, f.do(t, c.req))
+			reqs := f.sock.Requests("reply")
+			if len(reqs) != 1 {
+				t.Fatalf("%d replies, want 1", len(reqs))
 			}
-			calls := f.stub.Invocations(t, "reply")
-			if len(calls) != 1 {
-				t.Fatalf("%d reply calls, want 1", len(calls))
+			if got := string(reqs[0].Params); got != c.want {
+				t.Errorf("params %s, want %s", got, c.want)
 			}
-			if got := calls[0].Args; strings.Join(got, "\x00") != strings.Join(c.want, "\x00") {
-				t.Errorf("argv %q, want %q", got, c.want)
-			}
-			if calls[0].Dir != f.proj {
-				t.Errorf("cwd %q, want the project %q", calls[0].Dir, f.proj)
-			}
-			if len(calls[0].Stdin) != 0 {
-				t.Errorf("stdin %q, want none", calls[0].Stdin)
-			}
-			if n := len(f.stub.Emits(t)); n != 0 {
+			if n := len(f.emits(t)); n != 0 {
 				t.Errorf("%d emits, want none", n)
+			}
+			if calls := f.stub.Calls(t); len(calls) != 2 {
+				t.Errorf("decree calls %q, want only validation's", calls)
 			}
 		})
 	}
 }
 
-// TestReplyCreated: a 201 carries decree's id and path, and the to and
-// event replied.
-func TestReplyCreated(t *testing.T) {
+// TestReplyAccepted: a 202 carries decree's id, and the to and event
+// replied.
+func TestReplyAccepted(t *testing.T) {
 	f := newFixture(t, replyConfig)
 	rec := f.do(t, req{path: "/approve/r.w3", bearer: approveSecret, body: "ok"})
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status %d, body %s; want 201", rec.Code, rec.Body)
-	}
+	got := accepted(t, rec)
 	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type = %q", ct)
 	}
-	var got map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]string{
-		"id":    "20261005T043200Z-3d4e5f",
-		"path":  ".decree/inbox/20261005T043200Z-3d4e5f.md",
-		"to":    "r.w3",
-		"event": "approve",
-	}
-	if len(got) != len(want) {
+	var answer struct{ ID string }
+	json.Unmarshal(f.sock.Requests("reply")[0].Answer, &answer)
+	want := map[string]string{"id": answer.ID, "to": "r.w3", "event": "approve"}
+	if len(got) != len(want) || answer.ID == "" {
 		t.Errorf("body %v, want %v", got, want)
 	}
 	for k, v := range want {
 		if got[k] != v {
 			t.Errorf("%s = %q, want %q", k, got[k], v)
 		}
+	}
+}
+
+// TestReplyTwice is the acceptance criterion: a reply is 202, and a second
+// reply to the same wait is 409 with decree's message.
+func TestReplyTwice(t *testing.T) {
+	f := newFixture(t, replyConfig)
+	accepted(t, f.do(t, req{path: "/approve/r.w3", bearer: approveSecret}))
+	rec := f.do(t, req{path: "/approve/r.w3", bearer: approveSecret})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status %d, want 409", rec.Code)
+	}
+	if msg := errorBody(t, rec); msg != "the wait `r.w3` already has a reply" {
+		t.Errorf("error %q, want decree's message", msg)
 	}
 }
 
@@ -126,36 +127,37 @@ func TestReplyStatuses(t *testing.T) {
 		allow  string
 		runs   bool
 	}{
-		{name: "queued", req: req{path: "/approve/r.w3", bearer: approveSecret, body: "x"}, status: 201, runs: true},
-		{name: "note at the cap", req: req{path: "/approve/r", bearer: approveSecret, body: strings.Repeat("x", 16)}, status: 201, runs: true},
-		{name: "wait id at its limit", req: req{path: "/approve/" + long[1:], bearer: approveSecret}, status: 201, runs: true},
+		{name: "queued", req: req{path: "/approve/r.w3", bearer: approveSecret, body: "x"}, status: 202, runs: true},
+		{name: "note at the cap", req: req{path: "/approve/r", bearer: approveSecret, body: strings.Repeat("x", 16)}, status: 202, runs: true},
+		{name: "wait id at its limit", req: req{path: "/approve/" + long[1:], bearer: approveSecret}, status: 202, runs: true},
 		{name: "not waiting", setup: func(t *testing.T, f *fixture) {
-			f.stub.SetReply(t, 1, "", "error: run r is not waiting\n")
+			f.sock.Fail("reply", &decreetest.RPCError{Code: -32602, Message: "Invalid params", Data: "run r is not waiting"})
 		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 409, msg: "run r is not waiting", runs: true},
-		{name: "exit 1, no stderr", setup: func(t *testing.T, f *fixture) {
-			f.stub.SetReply(t, 1, "", "")
-		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 409, msg: "the run does not accept this reply", runs: true},
-		{name: "exit 2", setup: func(t *testing.T, f *fixture) {
-			f.stub.SetReply(t, 2, "", "error: secret detail\n")
-		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 500, msg: replyFailed, runs: true},
-		{name: "unreadable output", setup: func(t *testing.T, f *fixture) {
-			f.stub.SetReply(t, 0, "Usage: decree reply\n", "")
-		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 500, msg: replyFailed, runs: true},
-		{name: "output without id", setup: func(t *testing.T, f *fixture) {
-			f.stub.SetReply(t, 0, `{"path": ".decree/inbox/x.md"}`, "")
-		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 500, msg: replyFailed, runs: true},
-		{name: "timeout", setup: func(t *testing.T, f *fixture) {
-			f.stub.SetSleep(t, "reply", "5")
-			f.srv.EmitTimeout = 200 * time.Millisecond
-		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 500, msg: replyFailed, runs: true},
+		{name: "invalid params without data", setup: func(t *testing.T, f *fixture) {
+			f.sock.Fail("reply", &decreetest.RPCError{Code: -32602, Message: "Invalid params"})
+		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 409, msg: "Invalid params", runs: true},
+		{name: "internal", setup: func(t *testing.T, f *fixture) {
+			f.sock.Fail("reply", &decreetest.RPCError{Code: -32603, Message: "Internal error", Data: "secret detail"})
+		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 503, msg: replyFailed, runs: true},
+		{name: "queue full", setup: func(t *testing.T, f *fixture) {
+			f.sock.Fail("reply", &decreetest.RPCError{Code: -32001, Message: "Queue full", Data: map[string]any{"machine": "m", "queue": 1}})
+		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 503, msg: queueFull, runs: true},
+		{name: "no answer in time", setup: func(t *testing.T, f *fixture) {
+			f.sock.SetDelay("reply", 500*time.Millisecond)
+			f.srv.EmitTimeout = 100 * time.Millisecond
+		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 503, msg: noAnswer, runs: true},
+		{name: "not connected", setup: func(t *testing.T, f *fixture) {
+			f.sock.Close()
+			waitFor(t, "disconnected", func() bool { ok, _ := f.client.State(); return !ok })
+		}, req: req{path: "/approve/r", bearer: approveSecret}, status: 503, msg: notConnected},
 		{name: "note too large", req: req{path: "/approve/r", bearer: approveSecret, body: strings.Repeat("x", 17)}, status: 413, msg: "the body is larger than 16 bytes"},
-		{name: "NUL in the note", req: req{path: "/approve/r", bearer: approveSecret, body: "a\x00b"}, status: 400, msg: "the note must not contain a NUL byte"},
+		{name: "note not UTF-8", req: req{path: "/approve/r", bearer: approveSecret, body: "a\xffb"}, status: 400, msg: notUTF8},
 		{name: "wait_id too long", req: req{path: "/approve/" + long, bearer: approveSecret}, status: 400, msg: "parameter wait_id does not match its pattern"},
 		{name: "wait_id outside its pattern", req: req{path: "/approve/a%20b", bearer: approveSecret}, status: 400, msg: "parameter wait_id does not match its pattern"},
 		{name: "default wait-id pattern", req: req{path: "/strict/a%21b", bearer: secret, body: "x"}, status: 400, msg: "parameter w does not match its pattern"},
 		{name: "event outside its pattern", req: req{path: "/reply/r/Approve", bearer: secret}, status: 400, msg: "parameter e does not match its pattern"},
 		{name: "body required", req: req{path: "/strict/r.w1", bearer: secret, body: " "}, status: 400, msg: "a body is required"},
-		{name: "body required, given", req: req{path: "/strict/r.w1", bearer: secret, body: "why"}, status: 201, runs: true},
+		{name: "body required, given", req: req{path: "/strict/r.w1", bearer: secret, body: "why"}, status: 202, runs: true},
 		{name: "no bearer", req: req{path: "/approve/r"}, status: 401, msg: "unauthorized"},
 		{name: "GET", req: req{method: "GET", path: "/approve/r", bearer: approveSecret}, status: 405, msg: "method not allowed", allow: "POST"},
 	}
@@ -177,8 +179,11 @@ func TestReplyStatuses(t *testing.T) {
 			if got := rec.Header().Get("Allow"); got != c.allow {
 				t.Errorf("Allow = %q, want %q", got, c.allow)
 			}
-			if n := len(f.stub.Invocations(t, "reply")); (n > 0) != c.runs {
-				t.Errorf("decree reply ran %d times", n)
+			if c.status == 503 && rec.Header().Get("Retry-After") != "1" {
+				t.Errorf("Retry-After %q, want 1", rec.Header().Get("Retry-After"))
+			}
+			if n := len(f.sock.Requests("reply")); (n > 0) != c.runs {
+				t.Errorf("decree got %d replies", n)
 			}
 		})
 	}
@@ -193,11 +198,11 @@ func TestReplyOwnSecret(t *testing.T) {
 		r    req
 		want int
 	}{
-		{req{path: "/approve/r.w1", bearer: approveSecret, body: "ok"}, http.StatusCreated},
+		{req{path: "/approve/r.w1", bearer: approveSecret, body: "ok"}, http.StatusAccepted},
 		{req{path: "/approve/r.w1", bearer: secret, body: "ok"}, http.StatusUnauthorized},
 		{req{path: "/notify", bearer: approveSecret, body: "x"}, http.StatusUnauthorized},
 		{req{path: "/reply/r.w1/approve", bearer: approveSecret}, http.StatusUnauthorized},
-		{req{path: "/reply/r.w1/approve", bearer: secret}, http.StatusCreated},
+		{req{path: "/reply/r.w2/approve", bearer: secret}, http.StatusAccepted},
 	} {
 		rec := f.do(t, c.r)
 		if rec.Code != c.want {
@@ -207,45 +212,28 @@ func TestReplyOwnSecret(t *testing.T) {
 			t.Errorf("POST %s: no WWW-Authenticate", c.r.path)
 		}
 	}
-	if n := len(f.stub.Invocations(t, "reply")); n != 2 {
-		t.Errorf("%d reply calls, want 2", n)
+	if n := len(f.sock.Requests("reply")); n != 2 {
+		t.Errorf("%d replies, want 2", n)
 	}
 }
 
-// TestReplyEnvironment: decree reply gets the environment of SPEC.md §4
-// step 6: no DECREE_*, and the request's valid trace context.
-func TestReplyEnvironment(t *testing.T) {
+// TestReplyTraceContext: a reply carries the request's valid trace
+// context, and nothing of an invalid one.
+func TestReplyTraceContext(t *testing.T) {
 	const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 	f := newFixture(t, replyConfig)
-	t.Setenv("DECREE_RUN_ID", "20261005T000000Z-abcdef")
-	t.Setenv("TRACEPARENT", "00-11111111111111111111111111111111-2222222222222222-01")
-	t.Setenv("KEPT_VAR", "yes")
-	for _, h := range []http.Header{{"Traceparent": {tp}, "Tracestate": {"a=1"}}, {"Traceparent": {"garbage"}}} {
-		if rec := f.do(t, req{path: "/approve/r", bearer: approveSecret, header: h}); rec.Code != http.StatusCreated {
-			t.Fatalf("status %d, want 201", rec.Code)
-		}
+	for i, h := range []http.Header{{"Traceparent": {tp}, "Tracestate": {"a=1"}}, {"Traceparent": {"garbage"}}} {
+		accepted(t, f.do(t, req{path: "/approve/r" + strconv.Itoa(i), bearer: approveSecret, header: h}))
 	}
-	calls := f.stub.Invocations(t, "reply")
-	if len(calls) != 2 {
-		t.Fatalf("%d calls, want 2", len(calls))
+	replies := f.replies(t)
+	if len(replies) != 2 {
+		t.Fatalf("%d replies, want 2", len(replies))
 	}
-	for _, c := range calls {
-		for _, kv := range c.Env {
-			if strings.HasPrefix(kv, "DECREE_") {
-				t.Errorf("decree saw %s", kv)
-			}
-		}
-		if v, _ := c.Getenv("KEPT_VAR"); v != "yes" {
-			t.Errorf("KEPT_VAR = %q, want the rest of the environment kept", v)
-		}
+	if r := replies[0]; r.Traceparent != tp || r.Tracestate != "a=1" {
+		t.Errorf("valid: traceparent %q, tracestate %q", r.Traceparent, r.Tracestate)
 	}
-	parent, _ := calls[0].Getenv("TRACEPARENT")
-	state, _ := calls[0].Getenv("TRACESTATE")
-	if parent != tp || state != "a=1" {
-		t.Errorf("valid: TRACEPARENT %q, TRACESTATE %q", parent, state)
-	}
-	if parent, ok := calls[1].Getenv("TRACEPARENT"); ok {
-		t.Errorf("invalid: TRACEPARENT %q passed", parent)
+	if r := replies[1]; r.Traceparent != "" || r.Tracestate != "" {
+		t.Errorf("invalid: traceparent %q passed", r.Traceparent)
 	}
 }
 
@@ -255,19 +243,21 @@ func TestReplyLogged(t *testing.T) {
 	f := newFixture(t, replyConfig)
 	logs := captureLogs(f.srv)
 	f.do(t, req{path: "/reply/secret-wait-id/secretevent", bearer: secret, body: "secret note"})
-	f.stub.SetReply(t, 2, "", "")
+	f.sock.Fail("reply", &decreetest.RPCError{Code: -32603, Message: "Internal error", Data: "disk"})
 	f.do(t, req{path: "/reply/secret-wait-id/secretevent", bearer: secret, body: "secret note"})
 	recs := requestRecords(t, logs)
 	if len(recs) != 2 {
 		t.Fatalf("%d request records, want 2:\n%s", len(recs), logs)
 	}
-	if m := recs[0]; m["method"] != "POST" || m["route"] != "/reply/{w}/{e}" || m["status"] != 201.0 || m["message_id"] != "20261005T043200Z-3d4e5f" {
+	var answer struct{ ID string }
+	json.Unmarshal(f.sock.Requests("reply")[0].Answer, &answer)
+	if m := recs[0]; m["method"] != "POST" || m["route"] != "/reply/{w}/{e}" || m["status"] != 202.0 || m["message_id"] != answer.ID {
 		t.Errorf("record %v", m)
 	}
-	if m := recs[1]; m["status"] != 500.0 {
+	if m := recs[1]; m["status"] != 503.0 {
 		t.Errorf("record %v", m)
 	}
-	if !strings.Contains(logs.String(), "decree reply failed") {
+	if !strings.Contains(logs.String(), "decree's socket call failed") {
 		t.Errorf("the failure is not logged:\n%s", logs)
 	}
 	if strings.Contains(logs.String(), "secret") {
@@ -291,11 +281,11 @@ func TestReplyBudgets(t *testing.T) {
 	}
 	// ...which does not lock out a caller with the secret, who spends
 	// rate_max together with the emit endpoints.
-	if rec := f.do(t, ok); rec.Code != http.StatusCreated {
-		t.Fatalf("status %d, body %s; want 201", rec.Code, rec.Body)
+	if rec := f.do(t, ok); rec.Code != http.StatusAccepted {
+		t.Fatalf("status %d, body %s; want 202", rec.Code, rec.Body)
 	}
-	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusCreated {
-		t.Fatalf("emit endpoint: status %d, want 201", rec.Code)
+	if rec := f.do(t, req{path: "/notify/backup", bearer: secret, body: "x"}); rec.Code != http.StatusAccepted {
+		t.Fatalf("emit endpoint: status %d, want 202", rec.Code)
 	}
 	rec := f.do(t, ok)
 	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" {
@@ -340,9 +330,9 @@ endpoints:
 		status int
 		allow  string
 	}{
-		{req{path: "/hello", bearer: secret}, 201, ""},
-		{req{path: "/runs/x", bearer: secret}, 201, ""},
-		{req{path: "/r.w1/approve", bearer: secret}, 201, ""},
+		{req{path: "/hello", bearer: secret}, 202, ""},
+		{req{path: "/runs/x", bearer: secret}, 202, ""},
+		{req{path: "/r.w1/approve", bearer: secret}, 202, ""},
 		{req{method: "GET", path: "/openapi.json"}, 200, ""},
 		{req{method: "GET", path: "/hello", bearer: secret}, 405, "POST"},
 		{req{method: "GET", path: "/hello/x", bearer: secret}, 405, "POST"},

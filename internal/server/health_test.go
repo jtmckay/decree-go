@@ -33,7 +33,7 @@ func (d *fakeDaemon) state() DaemonState {
 func getHealth(t *testing.T, l *Live, method, path string) (int, http.Header, map[string]any) {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	l.ServeHTTP(rec, httptest.NewRequest(method, "http://decree-go-rest.test"+path, nil))
+	l.ServeHTTP(rec, httptest.NewRequest(method, "http://decree-go.test"+path, nil))
 	var body map[string]any
 	if method != http.MethodHead {
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
@@ -207,8 +207,8 @@ func TestHealthExemptFromBudgets(t *testing.T) {
 	if got := liveDo(t, l, req{method: http.MethodGet, path: "/nope"}); got != http.StatusNotFound {
 		t.Errorf("first failure: %d, want 404", got)
 	}
-	if got := liveDo(t, l, req{path: "/notify", bearer: secret, body: "x"}); got != http.StatusCreated {
-		t.Errorf("first authenticated request: %d, want 201", got)
+	if got := liveDo(t, l, req{path: "/notify", bearer: secret, body: "x"}); got != http.StatusAccepted {
+		t.Errorf("first authenticated request: %d, want 202", got)
 	}
 	// The failure budget is now spent, and /healthz is still served.
 	if got := liveDo(t, l, req{method: http.MethodGet, path: "/nope"}); got != http.StatusTooManyRequests {
@@ -225,7 +225,7 @@ func TestHealthWrongMethod(t *testing.T) {
 	f := newFixture(t, exampleConfig(t))
 	l := f.live(t)
 	rec := httptest.NewRecorder()
-	l.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://decree-go-rest.test/healthz", nil))
+	l.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://decree-go.test/healthz", nil))
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
 		t.Errorf("POST /healthz: %d, Allow %q; want 405 and GET, HEAD", rec.Code, rec.Header().Get("Allow"))
 	}
@@ -240,5 +240,68 @@ func TestHealthLogged(t *testing.T) {
 	recs := requestRecords(t, logs)
 	if len(recs) != 1 || recs[0]["route"] != "/healthz" || recs[0]["status"] != float64(503) {
 		t.Errorf("request records %v", recs)
+	}
+}
+
+// TestHealthSocket: /healthz names decree's socket as a dependency: 200
+// while connected; while not, 200 during the start-up grace period and
+// 503 after it.
+func TestHealthSocket(t *testing.T) {
+	cfg := strings.Replace(exampleConfig(t), "enabled: true ", "enabled: false ", 1)
+	f := newFixture(t, cfg)
+	l := f.live(t)
+
+	code, _, body := getHealth(t, l, http.MethodGet, "/healthz")
+	if code != http.StatusOK {
+		t.Fatalf("connected: %d, want 200; %v", code, body)
+	}
+	for path, want := range map[string]any{
+		"socket.path": ".decree/daemon.sock", "socket.connected": true, "socket.grace": true,
+	} {
+		if got := field(t, body, path); got != want {
+			t.Errorf("%s = %v, want %v", path, got, want)
+		}
+	}
+	if _, ok := field(t, body, "socket.since").(string); !ok {
+		t.Errorf("socket.since = %v, want a time", field(t, body, "socket.since"))
+	}
+
+	f.sock.Close()
+	waitFor(t, "disconnected", func() bool { ok, _ := f.client.State(); return !ok })
+	if code, _, body := getHealth(t, l, http.MethodGet, "/healthz"); code != http.StatusOK || field(t, body, "socket.connected") != false {
+		t.Errorf("within the grace period: %d %v, want 200, not connected", code, body)
+	}
+
+	l.started = time.Now().Add(-11 * time.Second)
+	code, _, body = getHealth(t, l, http.MethodGet, "/healthz")
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("after the grace period: %d, want 503", code)
+	}
+	for path, want := range map[string]any{
+		"ok": false, "socket.path": ".decree/daemon.sock", "socket.connected": false, "socket.grace": false,
+	} {
+		if got := field(t, body, path); got != want {
+			t.Errorf("%s = %v, want %v", path, got, want)
+		}
+	}
+
+	f.sock.Restart(t)
+	waitFor(t, "reconnected", func() bool { ok, _ := f.client.State(); return ok })
+	if code, _, _ := getHealth(t, l, http.MethodGet, "/healthz"); code != http.StatusOK {
+		t.Errorf("reconnected: %d, want 200", code)
+	}
+}
+
+// TestHealthGraceConfigured: daemon.grace sets the grace period; 0s has
+// none.
+func TestHealthGraceConfigured(t *testing.T) {
+	cfg := strings.Replace(exampleConfig(t), "enabled: true ", "enabled: false ", 1)
+	cfg = strings.Replace(cfg, "interval: 2s", "interval: 2s\n  grace: 0s", 1)
+	f := newFixture(t, cfg)
+	f.sock.Close()
+	waitFor(t, "disconnected", func() bool { ok, _ := f.client.State(); return !ok })
+	code, _, body := getHealth(t, f.live(t), http.MethodGet, "/healthz")
+	if code != http.StatusServiceUnavailable || field(t, body, "socket.grace") != false {
+		t.Errorf("no grace: %d %v, want 503", code, body)
 	}
 }

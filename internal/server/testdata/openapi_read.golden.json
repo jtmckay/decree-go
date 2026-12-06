@@ -1,8 +1,8 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, or serves files from one machine's state/ folder, read-only.",
-    "title": "decree-go-rest",
+    "description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, answers one run's status, or serves files from one machine's state/ folder, read-only.",
+    "title": "decree-go",
     "version": "1"
   },
   "paths": {
@@ -585,7 +585,7 @@
                 }
               }
             },
-            "description": "The daemon runs, or is disabled, and the config loaded."
+            "description": "The daemon runs, or is disabled; decree's socket is connected and ready, and NATS connected when configured, or the start-up grace period lasts; and the config loaded."
           },
           "503": {
             "content": {
@@ -595,7 +595,7 @@
                 }
               }
             },
-            "description": "The daemon is enabled but not running, or the last config reload failed."
+            "description": "The daemon is enabled but not running, decree's socket is not connected and ready, or NATS not connected, after the start-up grace period, or the last config reload failed."
           }
         },
         "security": [],
@@ -1468,7 +1468,21 @@
     },
     "/notify": {
       "post": {
-        "description": "Runs `decree emit --machine notify`, with the body on stdin. Authenticated with the default bearer secret.",
+        "description": "Sends decree's socket an emit for machine notify, with each param converted to the type of the machine's data and the body as the message body. Authenticated with the default bearer secret.",
+        "parameters": [
+          {
+            "description": "The caller's name for the request, 1 to 255 printable ASCII characters, that fit decree's limit of 255 once sent as http:<endpoint path>:<key>. A repeat within 24 hours queues nothing and answers the first 202 and id.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[ -~]+$",
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "text/plain": {
@@ -1477,11 +1491,11 @@
               }
             }
           },
-          "description": "The message body, opaque text of at most 262144 bytes; it must not be blank.",
+          "description": "The message body, opaque UTF-8 text of at most 262144 bytes; it must not be blank.",
           "required": true
         },
         "responses": {
-          "201": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
@@ -1489,7 +1503,15 @@
                 }
               }
             },
-            "description": "The message is queued."
+            "description": "decree owns the message: it is on disk, queued for the machine. A repeat of an Idempotency-Key answers the first message's id.",
+            "headers": {
+              "Idempotency-Key": {
+                "description": "The request's Idempotency-Key, echoed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -1499,7 +1521,7 @@
                 }
               }
             },
-            "description": "A parameter outside its pattern, a body that breaks the endpoint's body rule, or a message decree rejected."
+            "description": "A parameter outside its pattern, a param that does not convert to its data's type, a body that breaks the endpoint's body rule or is not UTF-8, a bad Idempotency-Key, or a message decree rejected."
           },
           "401": {
             "content": {
@@ -1539,7 +1561,7 @@
               }
             }
           },
-          "500": {
+          "503": {
             "content": {
               "application/json": {
                 "schema": {
@@ -1547,7 +1569,15 @@
                 }
               }
             },
-            "description": "decree could not queue the message."
+            "description": "The machine's queue is full, or decree is not reachable or did not answer: nothing is queued; try again.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again: 1.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -2214,13 +2244,70 @@
             ],
             "type": "object"
           },
+          "nats": {
+            "description": "The NATS connection; present only when the config has a nats: block.",
+            "properties": {
+              "connected": {
+                "type": "boolean"
+              },
+              "since": {
+                "description": "When it connected or was lost; null before it first connected.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "connected",
+              "since"
+            ],
+            "type": "object"
+          },
           "ok": {
             "type": "boolean"
+          },
+          "socket": {
+            "properties": {
+              "connected": {
+                "type": "boolean"
+              },
+              "grace": {
+                "description": "Whether the start-up grace period (daemon.grace) lasts, during which not being connected is healthy.",
+                "type": "boolean"
+              },
+              "path": {
+                "description": "decree's socket, relative to the project: .decree/daemon.sock.",
+                "type": "string"
+              },
+              "ready": {
+                "description": "Connected, and its credits.watch succeeded, so the credit gate holds decree's counts.",
+                "type": "boolean"
+              },
+              "since": {
+                "description": "When it connected or was lost; null before it first connected.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "path",
+              "connected",
+              "ready",
+              "since",
+              "grace"
+            ],
+            "type": "object"
           }
         },
         "required": [
           "ok",
           "daemon",
+          "socket",
           "config"
         ],
         "type": "object"
@@ -2292,15 +2379,10 @@
           "machine": {
             "description": "The machine the message names.",
             "type": "string"
-          },
-          "path": {
-            "description": "The queued file, relative to the project: .decree/inbox/<id>.md.",
-            "type": "string"
           }
         },
         "required": [
           "id",
-          "path",
           "machine"
         ],
         "type": "object"
@@ -2316,10 +2398,6 @@
             "description": "The reply's message id.",
             "type": "string"
           },
-          "path": {
-            "description": "The queued file, relative to the project: .decree/inbox/<id>.md.",
-            "type": "string"
-          },
           "to": {
             "description": "The wait id of the run replied to.",
             "type": "string"
@@ -2327,10 +2405,13 @@
         },
         "required": [
           "id",
-          "path",
           "to",
           "event"
         ],
+        "type": "object"
+      },
+      "RunStatus": {
+        "description": "One run's status as `decree status <id> --format json` prints it: decree's schema/v1/cli/status.schema.json, its run form.",
         "type": "object"
       }
     },

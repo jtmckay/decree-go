@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
-	"github.com/jtmckay/decree-go-rest/internal/daemon"
-	"github.com/jtmckay/decree-go-rest/internal/decreetest"
+	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/daemon"
+	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
-// syncBuffer is a stderr that a test may read while decree-go-rest writes it.
+// syncBuffer is a stderr that a test may read while decree-go writes it.
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -39,24 +39,24 @@ func (b *syncBuffer) String() string {
 	return b.b.String()
 }
 
-// instance is a decree-go-rest running in the test process.
+// instance is a decree-go running in the test process.
 type instance struct {
 	addr   string
 	stderr *syncBuffer
 	exited chan int
 }
 
-// serve runs decree-go-rest on the config at path and waits until /healthz
+// serve runs decree-go on the config at path and waits until /healthz
 // answers.
 func serve(t *testing.T, path string) *instance {
 	t.Helper()
 	in := &instance{addr: freeAddr(t), stderr: &syncBuffer{}, exited: make(chan int, 1)}
-	t.Setenv("DECREE_GO_REST_LISTEN", in.addr)
+	t.Setenv("DECREE_GO_LISTEN", in.addr)
 	go func() { in.exited <- run([]string{"-config", path}, &bytes.Buffer{}, in.stderr) }()
-	waitFor(t, "decree-go-rest to listen", func() bool {
+	waitFor(t, "decree-go to listen", func() bool {
 		select {
 		case code := <-in.exited:
-			t.Fatalf("decree-go-rest exited %d: %s", code, in.stderr)
+			t.Fatalf("decree-go exited %d: %s", code, in.stderr)
 		default:
 		}
 		resp, err := http.Get("http://" + in.addr + "/healthz")
@@ -84,7 +84,7 @@ func (in *instance) health(t *testing.T) (int, map[string]any) {
 	return resp.StatusCode, body
 }
 
-// terminate sends decree-go-rest SIGTERM and returns its exit code.
+// terminate sends decree-go SIGTERM and returns its exit code.
 func (in *instance) terminate(t *testing.T, within time.Duration) int {
 	t.Helper()
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
@@ -99,7 +99,7 @@ func (in *instance) wait(t *testing.T, within time.Duration) int {
 	case code := <-in.exited:
 		return code
 	case <-time.After(within):
-		t.Fatalf("decree-go-rest did not exit within %v; stderr:\n%s", within, in.stderr)
+		t.Fatalf("decree-go did not exit within %v; stderr:\n%s", within, in.stderr)
 		return -1
 	}
 }
@@ -117,7 +117,7 @@ func alive(pid int) bool {
 }
 
 // TestAcceptanceDaemonRestarts is the first acceptance criterion: with a
-// stub daemon that exits after one second, decree-go-rest restarts it with
+// stub daemon that exits after one second, decree-go restarts it with
 // growing delays, and /healthz is 503 while it is down.
 func TestAcceptanceDaemonRestarts(t *testing.T) {
 	path, stub := exampleProject(t)
@@ -185,9 +185,11 @@ func TestAcceptanceDaemonRestarts(t *testing.T) {
 // request has finished, and is not killed when it exits on it.
 func TestAcceptanceShutdownOrder(t *testing.T) {
 	path, stub := exampleProject(t)
-	stub.SetEmitSleep(t, "1")
+	sock := projectSocket(t, path)
+	sock.SetDelay("emit", time.Second)
 	in := serve(t, path)
 	pid := daemonPID(t, stub)
+	waitFor(t, "the credit watch", func() bool { return sock.Watchers() == 1 })
 
 	status := make(chan int, 1)
 	go func() {
@@ -202,28 +204,23 @@ func TestAcceptanceShutdownOrder(t *testing.T) {
 		resp.Body.Close()
 		status <- resp.StatusCode
 	}()
-	waitFor(t, "decree emit to start", func() bool { return len(stub.Emits(t)) == 1 })
+	waitFor(t, "the emit to reach decree", func() bool { return len(sock.Requests("emit")) == 1 })
 	if code := in.terminate(t, 10*time.Second); code != 0 {
 		t.Errorf("exit %d; stderr:\n%s", code, in.stderr)
 	}
-	if got := <-status; got != http.StatusCreated {
-		t.Errorf("in-flight request: %d, want 201", got)
+	if got := <-status; got != http.StatusAccepted {
+		t.Errorf("in-flight request: %d, want 202", got)
 	}
 
-	var order []string
-	for _, e := range stub.Events(t) {
-		if e.Kind != "start" {
-			order = append(order, e.Kind)
-		}
+	terms := stub.DaemonEvents(t, "term")
+	if len(terms) != 1 || terms[0].PID != pid {
+		t.Fatalf("SIGTERMs %+v, want one to %d", terms, pid)
 	}
-	if strings.Join(order, " ") != "emit-done term" {
-		t.Errorf("events %q, want the emit to finish before the daemon's SIGTERM", order)
-	}
-	if terms := stub.DaemonEvents(t, "term"); len(terms) != 1 || terms[0].PID != pid {
-		t.Errorf("SIGTERMs %+v, want one to %d", terms, pid)
+	if answered := sock.Requests("emit")[0].Answered; answered.IsZero() || !answered.Before(terms[0].Time) {
+		t.Errorf("emit answered at %v, SIGTERM at %v: want the emit to finish before the daemon's SIGTERM", answered, terms[0].Time)
 	}
 	if alive(pid) {
-		t.Error("the daemon outlived decree-go-rest")
+		t.Error("the daemon outlived decree-go")
 	}
 	if logs := in.stderr.String(); strings.Contains(logs, "killing it") {
 		t.Errorf("killed a daemon that exited on SIGTERM:\n%s", logs)
@@ -251,7 +248,7 @@ func TestAcceptanceShutdownKillsAfter15s(t *testing.T) {
 	}
 	select {
 	case code := <-in.exited:
-		t.Fatalf("decree-go-rest exited %d before 15 s", code)
+		t.Fatalf("decree-go exited %d before 15 s", code)
 	default:
 	}
 	if code := in.wait(t, 5*time.Second); code != 0 {
@@ -271,7 +268,7 @@ func TestAcceptanceShutdownKillsAfter15s(t *testing.T) {
 	}
 }
 
-// TestSecondInstanceRefused: a second decree-go-rest for the same project
+// TestSecondInstanceRefused: a second decree-go for the same project
 // exits 1 with an error naming the lock, and starts no daemon.
 func TestSecondInstanceRefused(t *testing.T) {
 	path, stub := exampleProject(t)
@@ -280,7 +277,7 @@ func TestSecondInstanceRefused(t *testing.T) {
 
 	code, _, errOut := runCLI("-config", path)
 	lock := filepath.Join(filepath.Dir(path), ".decree", daemon.LockName)
-	if code != 1 || !strings.Contains(errOut, lock) || !strings.Contains(errOut, "another decree-go-rest is running") {
+	if code != 1 || !strings.Contains(errOut, lock) || !strings.Contains(errOut, "another decree-go is running") {
 		t.Errorf("second instance: exit %d, stderr %q; want 1 naming %s", code, errOut, lock)
 	}
 	if n := len(stub.DaemonEvents(t, "start")); n != 1 {
@@ -318,7 +315,7 @@ func TestDaemonDisabled(t *testing.T) {
 	}
 }
 
-// TestDaemonDisabledReadOnly: without the daemon, decree-go-rest takes no
+// TestDaemonDisabledReadOnly: without the daemon, decree-go takes no
 // lock and so starts on a read-only .decree/, as the container mounts it.
 func TestDaemonDisabledReadOnly(t *testing.T) {
 	path, _ := exampleProject(t)

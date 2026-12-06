@@ -1,0 +1,6 @@
+#!/bin/sh
+# Replace with a real notification (ntfy, a chat webhook, mail). The sleep keeps
+# the run going long enough to fill the queue by hand: POST /notify three times.
+set -e
+echo "notify [$DECREE_DATA_PRIORITY] $DECREE_DATA_TITLE"
+sleep 30

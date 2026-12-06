@@ -1,6 +1,6 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/jtmckay/decree-go-rest/main/decree-go-rest.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jtmckay/decree-go/main/decree-go.schema.json
 listen: 127.0.0.1:8801 # keep it on localhost behind a reverse proxy
-secret_env: DECREE_GO_REST_SECRET # the default bearer secret, read from this environment variable
+secret_env: DECREE_GO_SECRET # the default bearer secret, read from this environment variable
 decree: decree # the decree binary; a name on PATH or a path
 
 daemon:
@@ -39,7 +39,7 @@ endpoints:
   # Answering a run's question, such as an approval, deserves its own secret.
   - path: /approve/{wait_id}
     action: reply # reply to a run waiting in a reply state
-    secret_env: DECREE_GO_REST_APPROVE_SECRET
+    secret_env: DECREE_GO_APPROVE_SECRET
     patterns: { wait_id: "[A-Za-z0-9._-]{1,128}" }
     body: optional # the note
     reply:
@@ -50,8 +50,46 @@ endpoints:
   # Nothing outside .decree/machines/gpu_lease/state/ is reachable.
   - path: /leases/by-id/{id}
     action: read # GET and HEAD; never runs decree
-    secret_env: DECREE_GO_REST_READ_SECRET # state/ holds anything the machine writes
+    secret_env: DECREE_GO_READ_SECRET # state/ holds anything the machine writes
     patterns: { id: "[0-9TZ.-]+-[a-f0-9]{6}" }
     read:
       machine: gpu_lease
       path: "status/leases/{{id}}.json" # under .decree/machines/gpu_lease/state/
+
+  # One run's status: what `decree status <id> --format json` prints,
+  # unchanged, or a 404 for an unknown run. A run's events hold what its
+  # scripts and decisions put in them, so it takes the read secret.
+  - path: /runs/{id}
+    action: status # GET and HEAD; runs `decree status`, read-only
+    secret_env: DECREE_GO_READ_SECRET
+    patterns: { id: '[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{6}' }
+    status: { run: "{{id}}" }
+
+# The same over NATS request-reply (SPEC.md §15), for a deployment with a
+# NATS server: a request { "id": "<run id>" } on decree.status answers the
+# run's status, and { "path": "<file>" } on decree.read.leases a file below
+# status/leases/ ({} its listing). The NATS account's publish permissions
+# on each subject are the only guard. Add the top-level block
+#
+# nats:
+#   url: nats://nats:4222
+#   creds_env: DECREE_GO_NATS_CREDS
+#
+# and, under endpoints:
+#
+#   - nats: { subject: decree.status }
+#     action: status
+#   - nats: { subject: decree.read.leases }
+#     action: read
+#     read: { machine: gpu_lease, path: status/leases }
+
+# An agent over MCP (SPEC.md §17): a tool per emit endpoint above,
+# run_status, and decree://runs/<id> to subscribe to, on its own secret,
+# DECREE_GO_MCP_SECRET. Add the top-level block
+#
+# mcp: {}
+#
+# and, only to let a model answer runs of a machine waiting in a reply
+# state (often a person's approval), name it:
+#
+# mcp: { reply_machines: [review] }

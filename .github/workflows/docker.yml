@@ -1,5 +1,5 @@
 # Tests, then builds the image of the Dockerfile and publishes it to
-# ghcr.io/jtmckay/decree-go-rest:
+# ghcr.io/jtmckay/decree-go:
 #   - a tag v1.2.3 pushes 1.2.3, 1.2 and latest (a pre-release such as
 #     v1.3.0-rc.1 pushes only its own tag);
 #   - a push to main pushes main and sha-<commit>;
@@ -27,7 +27,9 @@ jobs:
           go-version-file: go.mod
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
-      # TestEndToEnd is skipped here: it needs decree on PATH.
+      # TestEndToEnd and TestEndToEndNATS are skipped here: they need decree
+      # (0.6.3 or newer) on PATH. TestComposeExampleDockerConfig runs when the
+      # runner has docker compose.
       - run: go test -race ./...
 
   image:
@@ -48,7 +50,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/jtmckay/decree-go
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}

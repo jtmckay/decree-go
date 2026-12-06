@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 // OpenAPIVersion is the version of the OpenAPI document served at
@@ -33,6 +33,9 @@ func openAPI(c *config.Config) ([]byte, error) {
 	}
 
 	for _, e := range c.Endpoints {
+		if e.NATS != nil {
+			continue // not HTTP: a NATS endpoint has no path
+		}
 		var params []any
 		for _, name := range config.PathParams(e.Path) {
 			params = append(params, pathParameter(name, e.ParamPattern(name), MaxParamBytes))
@@ -45,6 +48,12 @@ func openAPI(c *config.Config) ([]byte, error) {
 			}
 			continue
 		}
+		if e.Action == config.ActionStatus {
+			for method, op := range statusOperations(c, e, params) {
+				add(e.Path, method, op)
+			}
+			continue
+		}
 		var op obj
 		if e.Action == config.ActionReply {
 			op = replyOperation(c, e)
@@ -52,7 +61,8 @@ func openAPI(c *config.Config) ([]byte, error) {
 			op = emitOperation(c, e)
 		}
 		if params != nil {
-			op["parameters"] = params
+			existing, _ := op["parameters"].([]any)
+			op["parameters"] = append(params, existing...)
 		}
 		add(e.Path, "post", op)
 	}
@@ -61,8 +71,8 @@ func openAPI(c *config.Config) ([]byte, error) {
 		"summary":  "The daemon's and the config's health",
 		"security": []any{},
 		"responses": obj{
-			"200": jsonResponse("The daemon runs, or is disabled, and the config loaded.", ref("Health")),
-			"503": jsonResponse("The daemon is enabled but not running, or the last config reload failed.", ref("Health")),
+			"200": jsonResponse("The daemon runs, or is disabled; decree's socket is connected and ready, and NATS connected when configured, or the start-up grace period lasts; and the config loaded.", ref("Health")),
+			"503": jsonResponse("The daemon is enabled but not running, decree's socket is not connected and ready, or NATS not connected, after the start-up grace period, or the last config reload failed.", ref("Health")),
 		},
 	})
 	add(config.OpenAPIPath, "get", obj{
@@ -76,9 +86,9 @@ func openAPI(c *config.Config) ([]byte, error) {
 	doc := document{
 		OpenAPI: OpenAPIVersion,
 		Info: obj{
-			"title":       "decree-go-rest",
+			"title":       "decree-go",
 			"version":     "1",
-			"description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, or serves files from one machine's state/ folder, read-only.",
+			"description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, answers one run's status, or serves files from one machine's state/ folder, read-only.",
 		},
 		Paths: paths,
 		Components: obj{
@@ -104,24 +114,30 @@ func emitOperation(c *config.Config, e config.Endpoint) obj {
 	if e.Message != nil {
 		machine = e.Message.Machine
 	}
+	accepted := jsonResponse("decree owns the message: it is on disk, queued for the machine. A repeat of an Idempotency-Key answers the first message's id.", ref("Message"))
+	accepted["headers"] = obj{"Idempotency-Key": obj{
+		"description": "The request's Idempotency-Key, echoed.",
+		"schema":      obj{"type": "string"},
+	}}
 	op := obj{
 		"summary":     "Queue a message for machine " + machine,
-		"description": fmt.Sprintf("Runs `decree emit --machine %s`, with the body on stdin. Authenticated with %s.", machine, secretName(c, e.SecretEnv)),
+		"description": fmt.Sprintf("Sends decree's socket an emit for machine %s, with each param converted to the type of the machine's data and the body as the message body. Authenticated with %s.", machine, secretName(c, e.SecretEnv)),
 		"security":    bearer,
+		"parameters":  []any{idempotencyHeader},
 		"responses": obj{
-			"201": jsonResponse("The message is queued.", ref("Message")),
-			"400": errorResponse("A parameter outside its pattern, a body that breaks the endpoint's body rule, or a message decree rejected."),
+			"202": accepted,
+			"400": errorResponse("A parameter outside its pattern, a param that does not convert to its data's type, a body that breaks the endpoint's body rule or is not UTF-8, a bad Idempotency-Key, or a message decree rejected."),
 			"401": errorResponse("A missing or wrong bearer secret."),
 			"413": errorResponse(fmt.Sprintf("A body larger than %d bytes.", c.Limits.MaxBodyBytes)),
 			"429": rateLimited,
-			"500": errorResponse("decree could not queue the message."),
+			"503": unavailableResponse("The machine's queue is full, or decree is not reachable or did not answer: nothing is queued; try again."),
 		},
 	}
 	switch e.Body {
 	case config.BodyRequired:
-		op["requestBody"] = textBody(true, fmt.Sprintf("The message body, opaque text of at most %d bytes; it must not be blank.", c.Limits.MaxBodyBytes))
+		op["requestBody"] = textBody(true, fmt.Sprintf("The message body, opaque UTF-8 text of at most %d bytes; it must not be blank.", c.Limits.MaxBodyBytes))
 	case config.BodyOptional:
-		op["requestBody"] = textBody(false, fmt.Sprintf("The message body, opaque text of at most %d bytes.", c.Limits.MaxBodyBytes))
+		op["requestBody"] = textBody(false, fmt.Sprintf("The message body, opaque UTF-8 text of at most %d bytes.", c.Limits.MaxBodyBytes))
 	}
 	return op
 }
@@ -135,25 +151,80 @@ func replyOperation(c *config.Config, e config.Endpoint) obj {
 	}
 	op := obj{
 		"summary":     "Reply " + event + " to a run waiting in a reply state",
-		"description": fmt.Sprintf("Runs `decree reply %s %s [-m=<note>] --format json`, with the body as the note. Authenticated with %s.", to, event, secretName(c, e.SecretEnv)),
+		"description": fmt.Sprintf("Sends decree's socket a reply to %s with event %s, with the body as the note. Authenticated with %s.", to, event, secretName(c, e.SecretEnv)),
 		"security":    bearer,
 		"responses": obj{
-			"201": jsonResponse("The reply is queued.", ref("Reply")),
-			"400": errorResponse("A parameter outside its pattern, a note that breaks the endpoint's body rule, or a note holding a NUL byte."),
+			"202": jsonResponse("decree owns the reply: it is on disk, queued for the run.", ref("Reply")),
+			"400": errorResponse("A parameter outside its pattern, or a note that breaks the endpoint's body rule or is not UTF-8."),
 			"401": errorResponse("A missing or wrong bearer secret."),
-			"409": errorResponse("The run is not waiting, or does not accept the event."),
+			"409": errorResponse("decree refused the reply: the run is not waiting, does not accept the event, or already has a reply."),
 			"413": errorResponse(fmt.Sprintf("A note larger than %d bytes.", c.Limits.MaxBodyBytes)),
 			"429": rateLimited,
-			"500": errorResponse("decree could not queue the reply."),
+			"503": unavailableResponse("decree is not reachable or did not answer: nothing is queued; try again."),
 		},
 	}
 	switch e.Body {
 	case config.BodyRequired:
-		op["requestBody"] = textBody(true, fmt.Sprintf("The note, passed unchanged, of at most %d bytes; it must not be blank.", c.Limits.MaxBodyBytes))
+		op["requestBody"] = textBody(true, fmt.Sprintf("The note, passed unchanged, UTF-8 text of at most %d bytes; it must not be blank.", c.Limits.MaxBodyBytes))
 	case config.BodyOptional:
-		op["requestBody"] = textBody(false, fmt.Sprintf("The optional note, passed unchanged, of at most %d bytes.", c.Limits.MaxBodyBytes))
+		op["requestBody"] = textBody(false, fmt.Sprintf("The optional note, passed unchanged, UTF-8 text of at most %d bytes.", c.Limits.MaxBodyBytes))
 	}
 	return op
+}
+
+// statusOperations are the GET and HEAD operations of a status endpoint:
+// one run's status, as `decree status <id> --format json` prints it.
+func statusOperations(c *config.Config, e config.Endpoint, params []any) map[string]obj {
+	run := ""
+	if e.Status != nil {
+		run = e.Status.Run
+	}
+	op := func(head bool) obj {
+		ok := obj{"description": "The run's status: what `decree status <id> --format json` prints, unchanged (decree's schema/v1/cli/status.schema.json, a run's derived status and its events)."}
+		if !head {
+			ok["content"] = obj{"application/json": obj{"schema": ref("RunStatus")}}
+		}
+		o := obj{
+			"summary":     "The status of run " + run,
+			"description": fmt.Sprintf("Runs `decree status %s --format json`, read-only, and answers its output unchanged. Authenticated with %s.", run, secretName(c, e.SecretEnv)),
+			"security":    bearer,
+			"responses": obj{
+				"200": ok,
+				"400": errorResponse("A parameter outside its pattern."),
+				"401": errorResponse("A missing or wrong bearer secret."),
+				"404": errorResponse("decree has no such run."),
+				"429": rateLimited,
+				"500": errorResponse("decree status failed."),
+			},
+		}
+		if head {
+			o["summary"] = "The status of run " + run + ", headers only"
+		}
+		if params != nil {
+			o["parameters"] = params
+		}
+		return o
+	}
+	return map[string]obj{"get": op(false), "head": op(true)}
+}
+
+// idempotencyHeader is an emit endpoint's Idempotency-Key header.
+var idempotencyHeader = obj{
+	"name":        "Idempotency-Key",
+	"in":          "header",
+	"required":    false,
+	"description": "The caller's name for the request, 1 to 255 printable ASCII characters, that fit decree's limit of 255 once sent as http:<endpoint path>:<key>. A repeat within 24 hours queues nothing and answers the first 202 and id.",
+	"schema":      obj{"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[ -~]+$"},
+}
+
+// unavailableResponse is a 503 with Retry-After.
+func unavailableResponse(description string) obj {
+	r := errorResponse(description)
+	r["headers"] = obj{"Retry-After": obj{
+		"description": "Seconds to wait before trying again: 1.",
+		"schema":      obj{"type": "integer"},
+	}}
+	return r
 }
 
 // restPattern is the pattern of the {rest} of a read endpoint: segments
@@ -291,24 +362,26 @@ var schemas = obj{
 	},
 	"Message": obj{
 		"type":                 "object",
-		"required":             []any{"id", "path", "machine"},
+		"required":             []any{"id", "machine"},
 		"additionalProperties": false,
 		"properties": obj{
 			"id":      obj{"type": "string", "description": "The message id, also its run id once decree claims it."},
-			"path":    obj{"type": "string", "description": "The queued file, relative to the project: .decree/inbox/<id>.md."},
 			"machine": obj{"type": "string", "description": "The machine the message names."},
 		},
 	},
 	"Reply": obj{
 		"type":                 "object",
-		"required":             []any{"id", "path", "to", "event"},
+		"required":             []any{"id", "to", "event"},
 		"additionalProperties": false,
 		"properties": obj{
 			"id":    obj{"type": "string", "description": "The reply's message id."},
-			"path":  obj{"type": "string", "description": "The queued file, relative to the project: .decree/inbox/<id>.md."},
 			"to":    obj{"type": "string", "description": "The wait id of the run replied to."},
 			"event": obj{"type": "string", "description": "The event sent."},
 		},
+	},
+	"RunStatus": obj{
+		"type":        "object",
+		"description": "One run's status as `decree status <id> --format json` prints it: decree's schema/v1/cli/status.schema.json, its run form.",
 	},
 	"Listing": obj{
 		"type":                 "object",
@@ -338,7 +411,7 @@ var schemas = obj{
 	},
 	"Health": obj{
 		"type":     "object",
-		"required": []any{"ok", "daemon", "config"},
+		"required": []any{"ok", "daemon", "socket", "config"},
 		"properties": obj{
 			"ok": obj{"type": "boolean"},
 			"daemon": obj{
@@ -350,6 +423,26 @@ var schemas = obj{
 					"pid":      obj{"type": []any{"integer", "null"}},
 					"restarts": obj{"type": "integer"},
 					"since":    obj{"type": []any{"string", "null"}, "format": "date-time"},
+				},
+			},
+			"socket": obj{
+				"type":     "object",
+				"required": []any{"path", "connected", "ready", "since", "grace"},
+				"properties": obj{
+					"path":      obj{"type": "string", "description": "decree's socket, relative to the project: .decree/daemon.sock."},
+					"connected": obj{"type": "boolean"},
+					"since":     obj{"type": []any{"string", "null"}, "format": "date-time", "description": "When it connected or was lost; null before it first connected."},
+					"ready":     obj{"type": "boolean", "description": "Connected, and its credits.watch succeeded, so the credit gate holds decree's counts."},
+					"grace":     obj{"type": "boolean", "description": "Whether the start-up grace period (daemon.grace) lasts, during which not being connected is healthy."},
+				},
+			},
+			"nats": obj{
+				"type":        "object",
+				"description": "The NATS connection; present only when the config has a nats: block.",
+				"required":    []any{"connected", "since"},
+				"properties": obj{
+					"connected": obj{"type": "boolean"},
+					"since":     obj{"type": []any{"string", "null"}, "format": "date-time", "description": "When it connected or was lost; null before it first connected."},
 				},
 			},
 			"config": obj{
@@ -365,7 +458,7 @@ var schemas = obj{
 }
 
 // pathParameter is a path parameter matching pattern, anchored as
-// decree-go-rest matches it, of at most maxLength bytes when that is not 0.
+// decree-go matches it, of at most maxLength bytes when that is not 0.
 func pathParameter(name, pattern string, maxLength int) obj {
 	schema := obj{"type": "string", "pattern": "^(?:" + pattern + ")$"}
 	if maxLength > 0 {

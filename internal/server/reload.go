@@ -7,11 +7,12 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 // Reload timings of SPEC.md §8.
@@ -36,6 +37,12 @@ type Live struct {
 	// Daemon reports the supervised daemon for /healthz; set it before
 	// serving. While it is nil an enabled daemon counts as not running.
 	Daemon func() DaemonState
+	// NATS reports the NATS connection for /healthz, nil when the startup
+	// config has no nats: block.
+	NATS func() (connected bool, since time.Time)
+	// Ingress runs the NATS endpoints; a reload applies the new config to
+	// it. nil when the startup config has no nats: block.
+	Ingress Ingress
 
 	path string
 	cur  atomic.Pointer[Server]
@@ -52,6 +59,13 @@ type Live struct {
 	lastErr error
 	// seen is the state of the file when it was last read.
 	seen fileStamp
+	// started is when serving began: the start of daemon.grace.
+	started time.Time
+}
+
+// Ingress is what a reload hands the NATS endpoints of a valid config.
+type Ingress interface {
+	Apply(c *config.Config) error
 }
 
 // NewLive serves s, built from c, which was loaded from path.
@@ -65,6 +79,7 @@ func NewLive(path string, c *config.Config, s *Server) *Live {
 		last:         c,
 		loadedAt:     time.Now(),
 		seen:         stampOf(path),
+		started:      time.Now(),
 	}
 	s.health = l.health
 	l.cur.Store(s)
@@ -149,16 +164,26 @@ func (l *Live) Reload() error {
 	}
 
 	old := l.cur.Load()
+	serving = l.servedMCP(serving, old)
 	next, err := newServer(serving, old.budgets, old.opts)
 	if err != nil {
 		return l.fail(err)
 	}
 	next.EmitTimeout = old.EmitTimeout
-	next.Environ = old.Environ
 	next.Logger = old.Logger
 	next.health = old.health
+	if l.Ingress != nil {
+		// Before the swap: a config whose NATS endpoints cannot run is
+		// not taken, as one whose routes cannot be built.
+		if err := l.Ingress.Apply(serving); err != nil {
+			return l.fail(err)
+		}
+	} else if serving.HasNATSEndpoints() {
+		l.Logger.Warn("NATS endpoints need the nats: block at startup; they start on restart")
+	}
 	old.budgets.setLimits(serving.Limits)
 	l.cur.Store(next)
+	next.activateMCP()
 
 	l.last = c
 	l.loadedAt = time.Now()
@@ -167,6 +192,31 @@ func (l *Live) Reload() error {
 	next.LogRoutes()
 	l.warnRestartOnly(c)
 	return nil
+}
+
+// servedMCP is c with the mcp: block that serves: the MCP endpoint
+// stays at the startup config's mcp.path until a restart, and an mcp:
+// block added or removed takes effect only on restart (SPEC.md §17),
+// so a removed one keeps the block that serves now. Its secret and
+// reply machines, and the tools, follow the reload.
+func (l *Live) servedMCP(c *config.Config, old *Server) *config.Config {
+	b := l.boot.MCP
+	if (b == nil) == (c.MCP == nil) && (b == nil || b.Path == c.MCP.Path) {
+		return c
+	}
+	cp := *c
+	switch {
+	case b == nil:
+		cp.MCP = nil
+	case c.MCP == nil:
+		served := *old.servingMCP
+		cp.MCP = &served
+	default:
+		m := *c.MCP
+		m.Path = b.Path
+		cp.MCP = &m
+	}
+	return &cp
 }
 
 // fail records and logs every error of a failed reload.
@@ -195,11 +245,34 @@ func (l *Live) warnRestartOnly(c *config.Config) {
 		{"project", c.ProjectDir != b.ProjectDir},
 		{"daemon.enabled", c.Daemon.Enabled != b.Daemon.Enabled},
 		{"daemon.interval", c.Daemon.Interval != b.Daemon.Interval},
+		{"nats", !reflect.DeepEqual(natsConn(c.NATS), natsConn(b.NATS))},
+		{"nats.egress", !reflect.DeepEqual(natsEgress(c.NATS), natsEgress(b.NATS))},
+		{"mcp", (c.MCP == nil) != (b.MCP == nil)},
+		{"mcp.path", c.MCP != nil && b.MCP != nil && c.MCP.Path != b.MCP.Path},
 	} {
 		if k.changed {
 			l.Logger.Warn("config key changed; it takes effect only on restart", "key", k.key)
 		}
 	}
+}
+
+// natsConn is the nats: connection block without its egress, nil when
+// absent.
+func natsConn(n *config.NATS) *config.NATS {
+	if n == nil {
+		return nil
+	}
+	cp := *n
+	cp.Egress = nil
+	return &cp
+}
+
+// natsEgress is the nats.egress block, nil when absent.
+func natsEgress(n *config.NATS) *config.NATSEgress {
+	if n == nil {
+		return nil
+	}
+	return n.Egress
 }
 
 // fileStamp is what polling compares: a changed modification time or

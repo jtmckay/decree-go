@@ -1,0 +1,4 @@
+#!/bin/sh
+# Replace with real lease keeping; GET /leases/by-id/<id> serves what it writes.
+set -e
+mkdir -p "$DECREE_STATE_DIR/status/leases"

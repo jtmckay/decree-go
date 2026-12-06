@@ -1,0 +1,11 @@
+# yaml-language-server: $schema=../../schema/v1/machine.schema.json
+name: comfy_image
+description: Render an image with ComfyUI; an example machine.
+initial: render
+data:
+  workflow:      { type: string, default: txt2img }
+  output_prefix: { type: string, default: comfy/out }
+states:
+  render: { invoke: render, transitions: { done: done } }
+  done:   { final: true }
+  failed: { final: true }

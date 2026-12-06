@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
 )
 
 const extraEndpoint = `
@@ -26,7 +26,7 @@ const extraEndpoint = `
 // the old one, with a modification time that is surely different.
 func replaceFile(t *testing.T, path, content string, mod time.Time) {
 	t.Helper()
-	tmp := filepath.Join(filepath.Dir(path), ".decree-go-rest.yml.tmp")
+	tmp := filepath.Join(filepath.Dir(path), ".decree-go.yml.tmp")
 	write(t, tmp, content)
 	if err := os.Chtimes(tmp, mod, mod); err != nil {
 		t.Fatal(err)
@@ -57,7 +57,7 @@ func liveDo(t *testing.T, l *Live, r req) int {
 	if r.method == "" {
 		r.method = http.MethodPost
 	}
-	hr := httptest.NewRequest(r.method, "http://decree-go-rest.test"+r.path, strings.NewReader(r.body))
+	hr := httptest.NewRequest(r.method, "http://decree-go.test"+r.path, strings.NewReader(r.body))
 	if r.bearer != "" {
 		hr.Header.Set("Authorization", "Bearer "+r.bearer)
 	}
@@ -80,25 +80,23 @@ func TestReloadSwapsOnValidChange(t *testing.T) {
 	}
 	cfg := strings.Replace(exampleConfig(t), "  - path: /notify\n", extraEndpoint+"\n  - path: /notify\n", 1)
 	replaceFile(t, f.path, cfg, time.Now().Add(time.Minute))
-	waitFor(t, "the reload", func() bool { return liveDo(t, l, req{path: "/extra", bearer: secret}) == http.StatusCreated })
+	waitFor(t, "the reload", func() bool { return liveDo(t, l, req{path: "/extra", bearer: secret}) == http.StatusAccepted })
 
 	loadedAt, err := l.ConfigState()
 	if err != nil || !loadedAt.After(before) {
 		t.Errorf("ConfigState = %v, %v; want a later load and no error", loadedAt, err)
 	}
-	if got := liveDo(t, l, req{path: "/notify/backup", bearer: secret, body: "x"}); got != http.StatusCreated {
-		t.Errorf("/notify/backup after the reload: %d, want 201", got)
+	if got := liveDo(t, l, req{path: "/notify/backup", bearer: secret, body: "x"}); got != http.StatusAccepted {
+		t.Errorf("/notify/backup after the reload: %d, want 202", got)
 	}
 	if !strings.Contains(logs.String(), `"msg":"config reloaded"`) {
 		t.Errorf("no reload record:\n%s", logs)
 	}
-	// The stub's calls: validation's --version and check at startup, and
-	// the emits; a reload that changes neither decree nor project runs no
-	// decree check.
-	for _, c := range f.stub.Calls(t)[2:] {
-		if !strings.Contains(c, " emit ") {
-			t.Errorf("reload ran decree: %s", c)
-		}
+	// The stub's calls: validation's --version and check at startup only;
+	// a reload that changes neither decree nor project runs no decree
+	// check, and an emit runs no decree.
+	if calls := f.stub.Calls(t); len(calls) != 2 {
+		t.Errorf("decree calls %q, want only startup's --version and check", calls)
 	}
 }
 
@@ -124,16 +122,16 @@ func TestAcceptanceInvalidReloadKeepsOld(t *testing.T) {
 		r      req
 		status int
 	}{
-		{req{path: "/notify/backup", bearer: secret, body: "x"}, 201},
-		{req{path: "/comfy/a/b", bearer: comfySecret, body: "x"}, 201},
+		{req{path: "/notify/backup", bearer: secret, body: "x"}, 202},
+		{req{path: "/comfy/a/b", bearer: comfySecret, body: "x"}, 202},
 		{req{path: "/extra", bearer: secret}, 404},
 	} {
 		if got := liveDo(t, l, c.r); got != c.status {
 			t.Errorf("%s: %d, want %d", c.r.path, got, c.status)
 		}
 	}
-	if e := f.stub.Emits(t)[1]; !strings.Contains(strings.Join(e.Args, " "), "--machine comfy_image") {
-		t.Errorf("the old route emitted %q", e.Args)
+	if e := f.emits(t)[1]; e.Machine != "comfy_image" {
+		t.Errorf("the old route emitted to %q", e.Machine)
 	}
 	if !strings.Contains(logs.String(), "machine missing") {
 		t.Errorf("the error is not logged:\n%s", logs)
@@ -145,15 +143,15 @@ func TestAcceptanceInvalidReloadKeepsOld(t *testing.T) {
 		_, err := l.ConfigState()
 		return err != nil && !strings.Contains(err.Error(), "machine missing")
 	})
-	if got := liveDo(t, l, req{path: "/notify/backup", bearer: secret, body: "x"}); got != 201 {
-		t.Errorf("after unparseable YAML: %d, want 201", got)
+	if got := liveDo(t, l, req{path: "/notify/backup", bearer: secret, body: "x"}); got != 202 {
+		t.Errorf("after unparseable YAML: %d, want 202", got)
 	}
 
 	// A valid config clears the error.
 	replaceFile(t, f.path, exampleConfig(t)+extraEndpoint, time.Now().Add(3*time.Minute))
 	waitFor(t, "the valid reload", func() bool { _, err := l.ConfigState(); return err == nil })
-	if got := liveDo(t, l, req{path: "/extra", bearer: secret}); got != 201 {
-		t.Errorf("/extra after the valid reload: %d, want 201", got)
+	if got := liveDo(t, l, req{path: "/extra", bearer: secret}); got != 202 {
+		t.Errorf("/extra after the valid reload: %d, want 202", got)
 	}
 }
 
@@ -161,11 +159,11 @@ func TestAcceptanceInvalidReloadKeepsOld(t *testing.T) {
 // swap finishes on the route table it started on.
 func TestReloadInFlightFinishesOnOldTable(t *testing.T) {
 	f := newFixture(t, exampleConfig(t))
-	f.stub.SetEmitSleep(t, "1")
+	f.sock.SetDelay("emit", time.Second)
 	l := f.live(t)
 	status := make(chan int, 1)
 	go func() { status <- liveDo(t, l, req{path: "/comfy/a/b", bearer: comfySecret, body: "x"}) }()
-	waitFor(t, "decree emit to start", func() bool { return len(f.stub.Emits(t)) == 1 })
+	waitFor(t, "the emit to reach decree", func() bool { return len(f.emits(t)) == 1 })
 
 	// The new config has no /comfy endpoint at all.
 	cfg := exampleConfig(t)
@@ -177,8 +175,8 @@ func TestReloadInFlightFinishesOnOldTable(t *testing.T) {
 	if got := liveDo(t, l, req{path: "/comfy/a/b", bearer: comfySecret, body: "x"}); got != http.StatusNotFound {
 		t.Errorf("/comfy after the reload: %d, want 404", got)
 	}
-	if got := <-status; got != http.StatusCreated {
-		t.Errorf("in-flight /comfy: %d, want 201", got)
+	if got := <-status; got != http.StatusAccepted {
+		t.Errorf("in-flight /comfy: %d, want 202", got)
 	}
 }
 
@@ -237,11 +235,12 @@ func TestReloadRestartOnlyKeys(t *testing.T) {
 	if got := strings.Join(warned, " "); got != "listen project daemon.enabled daemon.interval" {
 		t.Errorf("warnings for %q", got)
 	}
-	if got := liveDo(t, l, req{path: "/extra", bearer: secret}); got != http.StatusCreated {
-		t.Fatalf("/extra: %d, want 201", got)
+	if got := liveDo(t, l, req{path: "/extra", bearer: secret}); got != http.StatusAccepted {
+		t.Fatalf("/extra: %d, want 202", got)
 	}
-	if e := f.stub.Emits(t)[0]; e.Dir != f.proj {
-		t.Errorf("decree ran in %s, want the running project %s", e.Dir, f.proj)
+	// The emit went to the running project's socket.
+	if e := f.emits(t); len(e) != 1 || e[0].Machine != "flags" {
+		t.Errorf("the running project's socket got %v", e)
 	}
 	// The project changed, so step 7 ran: decree check in the new project.
 	if calls := f.stub.Calls(t); !strings.Contains(strings.Join(calls, "\n"), "cwd="+other+" check") {
@@ -264,8 +263,8 @@ func TestReloadRunsDecreeCheckWhenDecreeChanges(t *testing.T) {
 	if err := l.Reload(); err == nil {
 		t.Fatal("a changed decree whose check fails: reload succeeded")
 	}
-	if got := liveDo(t, l, req{path: "/extra", bearer: secret}); got != http.StatusCreated {
-		t.Errorf("/extra: %d, want 201 from the kept config", got)
+	if got := liveDo(t, l, req{path: "/extra", bearer: secret}); got != http.StatusAccepted {
+		t.Errorf("/extra: %d, want 202 from the kept config", got)
 	}
 }
 
@@ -333,7 +332,7 @@ func TestReloadReplySecret(t *testing.T) {
 	newApproveSecret := strings.Repeat("n", 33)
 	t.Setenv("NEW_APPROVE_SECRET", newApproveSecret)
 
-	cfg := strings.Replace(exampleConfig(t), "secret_env: DECREE_GO_REST_APPROVE_SECRET", "secret_env: NEW_APPROVE_SECRET", 1)
+	cfg := strings.Replace(exampleConfig(t), "secret_env: DECREE_GO_APPROVE_SECRET", "secret_env: NEW_APPROVE_SECRET", 1)
 	if cfg == exampleConfig(t) {
 		t.Fatal("the example config has no reply secret to change")
 	}
@@ -346,8 +345,8 @@ func TestReloadReplySecret(t *testing.T) {
 		status int
 	}{
 		{req{path: "/approve/r", bearer: approveSecret}, 401},
-		{req{path: "/approve/r", bearer: newApproveSecret}, 201},
-		{req{path: "/notify/backup", bearer: secret, body: "x"}, 201},
+		{req{path: "/approve/r", bearer: newApproveSecret}, 202},
+		{req{path: "/notify/backup", bearer: secret, body: "x"}, 202},
 	} {
 		if got := liveDo(t, l, c.r); got != c.status {
 			t.Errorf("%s %s with %.1s…: %d, want %d", c.r.method, c.r.path, c.r.bearer, got, c.status)
@@ -361,8 +360,8 @@ func TestReloadReplySecret(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "UNSET_APPROVE_SECRET is not set") {
 		t.Fatalf("reload with an unset secret: %v", err)
 	}
-	if got := liveDo(t, l, req{path: "/approve/r", bearer: newApproveSecret}); got != 201 {
-		t.Errorf("reply after the failed reload: %d, want 201", got)
+	if got := liveDo(t, l, req{path: "/approve/r2", bearer: newApproveSecret}); got != 202 {
+		t.Errorf("reply after the failed reload: %d, want 202", got)
 	}
 }
 
@@ -383,6 +382,39 @@ func TestReloadKeepsOpenAPISwitch(t *testing.T) {
 		}
 		if got := liveDo(t, l, req{method: "GET", path: "/openapi.json"}); got != want {
 			t.Errorf("openapi %v after a reload: %d, want %d", on, got, want)
+		}
+	}
+}
+
+// TestReloadEgressRestartOnly: against the startup config, a change to
+// nats.egress alone warns for nats.egress, not for the nats: connection;
+// a change to the connection alone warns for nats.
+func TestReloadEgressRestartOnly(t *testing.T) {
+	const boot = "nats: { url: nats://127.0.0.1:4222, egress: { project: shop } }\n"
+	f := newFixture(t, boot+exampleConfig(t))
+	logs := captureLogs(f.srv)
+	l := f.live(t)
+	seen := 0
+	for _, step := range []struct{ nats, want string }{
+		{"nats: { url: nats://127.0.0.1:4222, egress: { project: shop, machines: [notify] } }\n", "nats.egress"},
+		{"nats: { url: nats://127.0.0.1:4223, egress: { project: shop } }\n", "nats"},
+		{"nats: { url: nats://127.0.0.1:4222 }\n", "nats.egress"},
+		{boot, ""},
+	} {
+		write(t, f.path, step.nats+exampleConfig(t))
+		if err := l.Reload(); err != nil {
+			t.Fatal(err)
+		}
+		recs := logs.records(t)
+		var warned []string
+		for _, m := range recs[seen:] {
+			if m["level"] == "WARN" {
+				warned = append(warned, fmt.Sprint(m["key"]))
+			}
+		}
+		seen = len(recs)
+		if got := strings.Join(warned, " "); got != step.want {
+			t.Errorf("%q: warnings for %q, want %q", step.nats, got, step.want)
 		}
 	}
 }

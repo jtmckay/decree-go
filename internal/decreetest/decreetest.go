@@ -1,6 +1,8 @@
-// Package decreetest provides a stub `decree` executable for tests
-// (SPEC.md §12). The stub is a shell script in a temp directory. It records
-// every call and answers from files that a test can change at any time.
+// Package decreetest provides test doubles of decree 0.6.3 (SPEC.md §12):
+// a stub `decree` executable, a shell script in a temp directory that
+// answers --version, check, daemon and status <id> --format json, records every call and answers from
+// files that a test can change at any time; and a stub of the daemon's
+// socket (ServeSocket), which every emit and reply goes through.
 package decreetest
 
 import (
@@ -30,30 +32,6 @@ type Stub struct {
 const script = `#!/bin/sh
 d=$(dirname "$0")
 { printf 'cwd=%s' "$PWD"; for a in "$@"; do printf ' %s' "$a"; done; printf '\n'; } >> "$d/calls.log"
-# record saves this call of $cmd in $cmd.<n>.*, NUL-separating argv so that an
-# argument holding a newline survives, and lists <n> in $cmd.calls.
-record() {
-	n=$$
-	printf '%s\n' "$PWD" > "$d/$cmd.$n.cwd"
-	for a in "$@"; do printf '%s\0' "$a"; done > "$d/$cmd.$n.argv"
-	env > "$d/$cmd.$n.env"
-	umask > "$d/$cmd.$n.umask"
-	cat > "$d/$cmd.$n.stdin"
-	echo "$n" >> "$d/$cmd.calls"
-}
-# answer prints $1's answer, after its sleep if one is set: its stderr and
-# exit code when that is not 0, else its stdout.
-answer() {
-	if [ -s "$d/$1.sleep" ]; then sleep "$(cat "$d/$1.sleep")"; fi
-	code=$(cat "$d/$1.exit")
-	if [ "$code" != 0 ]; then
-		cat "$d/$1.stderr" >&2
-		exit "$code"
-	fi
-	cat "$d/$1.json"
-	exit 0
-}
-cmd=$1
 case "$1" in
 --version|-v)
 	cat "$d/version"
@@ -64,24 +42,6 @@ check)
 	code=$(cat "$d/check.exit")
 	if [ "$code" != 0 ]; then echo "error: decree check found errors" >&2; fi
 	exit "$code"
-	;;
-reply)
-	record "$@"
-	answer "$cmd"
-	;;
-emit)
-	record "$@"
-	if [ -s "$d/emit.sleep" ]; then sleep "$(cat "$d/emit.sleep")"; fi
-	code=$(cat "$d/emit.exit")
-	echo "emit-done $n" >> "$d/events.log"
-	if [ "$code" != 0 ]; then
-		cat "$d/emit.stderr" >&2
-		exit "$code"
-	fi
-	if [ -s "$d/emit.json" ]; then cat "$d/emit.json"; exit 0; fi
-	id=$(printf '20261005T043125Z-%06x' "$n")
-	printf '{\n  "id": "%s",\n  "path": ".decree/inbox/%s.md"\n}\n' "$id" "$id"
-	exit 0
 	;;
 daemon)
 	if [ "$(cat "$d/daemon.term")" = ignore ]; then
@@ -109,12 +69,36 @@ daemon)
 		n=$((n + 1))
 	done
 	;;
+status)
+	shift
+	id=""
+	prev=""
+	for a in "$@"; do
+		case "$a" in
+		--format|--) ;;
+		json) [ "$prev" = --format ] || id="$a" ;;
+		*) id="$a" ;;
+		esac
+		prev="$a"
+	done
+	if [ -e "$d/status.fail" ]; then
+		cat "$d/status.fail" >&2
+		exit 2
+	fi
+	if [ -n "$id" ] && [ -f "$d/status/$id.json" ]; then
+		cat "$d/status/$id.json"
+		exit 0
+	fi
+	echo "error: no run $id in .decree/runs/" >&2
+	exit 1
+	;;
 esac
 echo "error: the stub does not implement $1" >&2
 exit 2
 `
 
-// New writes a stub decree that reports version 0.6.0 and a valid project.
+// New writes a stub decree that reports version 0.6.3 and a valid project.
+// It does not implement emit or reply: decree-go sends those to the socket.
 func New(t testing.TB) *Stub {
 	t.Helper()
 	dir := t.TempDir()
@@ -122,141 +106,11 @@ func New(t testing.TB) *Stub {
 	if err := os.WriteFile(s.Path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	s.SetVersion(t, "decree 0.6.0")
+	s.SetVersion(t, "decree 0.6.3")
 	s.SetCheck(t, ValidCheck, 0)
-	s.SetEmit(t, 0, "")
-	s.write(t, "emit.json", "")
-	s.write(t, "emit.sleep", "")
-	s.SetReply(t, 0, ReplyOutput, "")
 	s.write(t, "daemon.term", "")
 	s.write(t, "daemon.ticks", "")
 	return s
-}
-
-// SetEmit sets the exit code of `decree emit` and, when it is not 0, what it
-// prints on stderr. With exit 0 the stub prints a new id and path, as
-// decree 0.6 does (schema/v1/cli/emit.schema.json), unless SetEmitOutput replaced them.
-func (s *Stub) SetEmit(t testing.TB, exit int, stderr string) {
-	t.Helper()
-	s.write(t, "emit.exit", strconv.Itoa(exit)+"\n")
-	s.write(t, "emit.stderr", stderr)
-}
-
-// SetEmitOutput replaces what a successful `decree emit` prints on stdout.
-func (s *Stub) SetEmitOutput(t testing.TB, out string) {
-	t.Helper()
-	s.write(t, "emit.json", out)
-}
-
-// SetEmitSleep makes `decree emit` sleep before it answers; d is an
-// argument of sleep(1), such as "0.5" or "" for none.
-func (s *Stub) SetEmitSleep(t testing.TB, d string) {
-	t.Helper()
-	s.write(t, "emit.sleep", d)
-}
-
-// ReplyOutput is `decree reply --format json` for a queued reply, as decree
-// 0.6 prints it (schema/v1/cli/reply.schema.json); the stub prints it by
-// default.
-const ReplyOutput = `{
-  "id": "20261005T043200Z-3d4e5f",
-  "path": ".decree/inbox/20261005T043200Z-3d4e5f.md"
-}
-`
-
-// SetReply sets what `decree reply` prints on stdout and stderr, and its
-// exit code. stdout is printed only on exit 0, stderr only otherwise.
-func (s *Stub) SetReply(t testing.TB, exit int, stdout, stderr string) {
-	t.Helper()
-	s.setAnswer(t, "reply", exit, stdout, stderr)
-}
-
-func (s *Stub) setAnswer(t testing.TB, cmd string, exit int, stdout, stderr string) {
-	t.Helper()
-	s.write(t, cmd+".exit", strconv.Itoa(exit)+"\n")
-	s.write(t, cmd+".json", stdout)
-	s.write(t, cmd+".stderr", stderr)
-	s.SetSleep(t, cmd, "")
-}
-
-// SetSleep makes `decree <cmd>`, such as reply, sleep before it answers; d is an argument of sleep(1), such as "0.5" or "" for none.
-func (s *Stub) SetSleep(t testing.TB, cmd, d string) {
-	t.Helper()
-	s.write(t, cmd+".sleep", d)
-}
-
-// Emit is one recorded `decree emit` or `decree reply`.
-type Emit = Invocation
-
-// Invocation is one recorded call of a decree command.
-type Invocation struct {
-	// Args are the arguments after the program name.
-	Args []string
-	// Dir is the working directory.
-	Dir string
-	// Env is the environment, one NAME=value per entry.
-	Env []string
-	// Stdin is everything read from stdin.
-	Stdin []byte
-	// StdinFile is the file the stub wrote stdin to, created under the
-	// umask decree saw.
-	StdinFile string
-	// Umask is the output of umask(1), such as "0027".
-	Umask string
-}
-
-// Getenv returns the value of name in the recorded environment.
-func (e Invocation) Getenv(name string) (string, bool) {
-	for _, kv := range e.Env {
-		if k, v, ok := strings.Cut(kv, "="); ok && k == name {
-			return v, true
-		}
-	}
-	return "", false
-}
-
-// Emits returns every `decree emit` the stub completed, in order.
-func (s *Stub) Emits(t testing.TB) []Emit {
-	t.Helper()
-	return s.Invocations(t, "emit")
-}
-
-// Invocations returns every recorded call of cmd ("emit" or "reply"), in order.
-func (s *Stub) Invocations(t testing.TB, cmd string) []Invocation {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(s.Dir, cmd+".calls"))
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []Invocation
-	for _, n := range strings.Fields(string(raw)) {
-		base := filepath.Join(s.Dir, cmd+"."+n+".")
-		var args []string
-		if a := s.read(t, base+"argv"); a != "" {
-			args = strings.Split(strings.TrimSuffix(a, "\x00"), "\x00")
-		}
-		out = append(out, Invocation{
-			Args:      args,
-			Dir:       strings.TrimSuffix(s.read(t, base+"cwd"), "\n"),
-			Env:       lines(s.read(t, base+"env")),
-			Stdin:     []byte(s.read(t, base+"stdin")),
-			StdinFile: base + "stdin",
-			Umask:     strings.TrimSpace(s.read(t, base+"umask")),
-		})
-	}
-	return out
-}
-
-func (s *Stub) read(t testing.TB, path string) string {
-	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(raw)
 }
 
 func lines(s string) []string {
@@ -302,10 +156,9 @@ func (s *Stub) ExitDaemon(t testing.TB, code int) {
 }
 
 // Event is one line of the stub's event log, which orders what the
-// daemons and emits did: "start <pid> <time>" (a daemon is ready, its
-// SIGTERM handling in place), "exit <pid> <time>",
-// "term <pid> <time>" (a daemon got SIGTERM) and "emit-done <n>" (an emit
-// is about to exit).
+// daemons did: "start <pid> <time>" (a daemon is ready, its SIGTERM
+// handling in place), "exit <pid> <time>" and "term <pid> <time>" (a
+// daemon got SIGTERM).
 type Event struct {
 	Kind string
 	PID  int
@@ -359,6 +212,31 @@ func (s *Stub) DaemonEvents(t testing.TB, kind string) []Event {
 func (s *Stub) SetVersion(t testing.TB, out string) {
 	t.Helper()
 	s.write(t, "version", out+"\n")
+}
+
+// SetStatus makes `decree status <id> --format json` print out, as for
+// a run that exists. Any other id is unknown: decree's error on stderr,
+// nothing on stdout, exit code 1.
+func (s *Stub) SetStatus(t testing.TB, id, out string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(s.Dir, "status"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.write(t, filepath.Join("status", id+".json"), out)
+}
+
+// FailStatus makes every `decree status` print msg on stderr and exit 2,
+// as a failure other than an unknown run does; "" undoes it.
+func (s *Stub) FailStatus(t testing.TB, msg string) {
+	t.Helper()
+	p := filepath.Join(s.Dir, "status.fail")
+	if msg == "" {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return
+	}
+	s.write(t, "status.fail", msg+"\n")
 }
 
 // SetCheck sets what `decree check` prints on stdout and its exit code.

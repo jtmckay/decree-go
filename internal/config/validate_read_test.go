@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
-	"github.com/jtmckay/decree-go-rest/internal/decreetest"
+	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
 // TestValidateRead covers the rules of a read endpoint: its shape, its
@@ -123,7 +123,7 @@ func TestValidateRead(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(config.ListenEnv, "")
-			t.Setenv("DECREE_GO_REST_SECRET", goodSecret)
+			t.Setenv("DECREE_GO_SECRET", goodSecret)
 			proj := newProject(t)
 			stub := decreetest.New(t)
 			c := load(t, proj, stub, tc.body)

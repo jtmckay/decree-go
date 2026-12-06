@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +25,7 @@ const (
 	RuleSecrets      = "secrets"      // step 6
 	RuleDecree       = "decree"       // step 7
 	RuleConfig       = "config"       // values outside the seven steps: endpoints, body, limits, project
+	RuleNATS         = "nats"         // the nats: block and NATS endpoints (SPEC.md §15)
 )
 
 // MinSecretLen is the shortest accepted secret (SPEC.md §10).
@@ -89,8 +92,14 @@ func PathParams(path string) []string {
 func Validate(c *Config, opts Options) Errors {
 	v := &validator{c: c, machines: map[string]*machineData{}}
 	v.config()
+	v.natsConfig()
 	v.paths()
+	seenSources := map[string]bool{}
 	for _, e := range c.Endpoints {
+		if e.NATS != nil {
+			v.natsEndpoint(e, seenSources)
+			continue
+		}
 		v.endpoint(e)
 	}
 	v.secrets()
@@ -132,6 +141,9 @@ func (v *validator) config() {
 	if c.Daemon.Interval <= 0 {
 		v.add("", RuleConfig, "daemon.interval: must be positive")
 	}
+	if c.Daemon.Grace < 0 {
+		v.add("", RuleConfig, "daemon.grace: must not be negative")
+	}
 	if c.Limits.MaxBodyBytes <= 0 {
 		v.add("", RuleConfig, "limits.max_body_bytes: must be positive")
 	}
@@ -144,9 +156,12 @@ func (v *validator) config() {
 	if c.Limits.RateFailMax <= 0 {
 		v.add("", RuleConfig, "limits.rate_fail_max: must be positive")
 	}
+	if c.Limits.MaxInFlight <= 0 {
+		v.add("", RuleConfig, "limits.max_in_flight: must be positive")
+	}
 	for _, e := range c.Endpoints {
-		if e.Action == ActionRead {
-			continue // a read endpoint takes no body: readEndpoint reports one
+		if e.Action == ActionRead || e.Action == ActionStatus || e.NATS != nil {
+			continue // none takes a body: readEndpoint, statusEndpoint or natsEndpoint reports one
 		}
 		switch e.Body {
 		case BodyRequired, BodyOptional, BodyNone:
@@ -163,8 +178,12 @@ var reservedRoutes = []string{"GET " + HealthPath, "GET " + OpenAPIPath}
 // paths is step 1, plus the reserved paths of SPEC.md §7.
 func (v *validator) paths() {
 	mux := http.NewServeMux()
+	defer v.mcp(mux)
 	seen := map[string]bool{}
 	for _, e := range v.c.Endpoints {
+		if e.NATS != nil {
+			continue // natsEndpoint checks it: it has no path
+		}
 		p := e.Path
 		if !v.pathShape(p) {
 			continue
@@ -195,9 +214,13 @@ func (v *validator) paths() {
 const RestParam = "rest"
 
 // Routes are the net/http patterns that serve the endpoint: POST <path>
-// for emit and reply; GET <path> for read, and GET <path>/{rest...} too
-// when the path has no parameters. It assumes the path passed step 1.
+// for emit and reply; GET <path> for status; GET <path> for read, and
+// GET <path>/{rest...} too when the path has no parameters. It assumes
+// the path passed step 1.
 func (e Endpoint) Routes() []string {
+	if e.Action == ActionStatus {
+		return []string{http.MethodGet + " " + e.Path}
+	}
 	if e.Action != ActionRead {
 		return []string{http.MethodPost + " " + e.Path}
 	}
@@ -222,17 +245,22 @@ func reservedConflict(pattern string) error {
 
 // pathShape checks one path's shape and reports every problem with it.
 func (v *validator) pathShape(p string) bool {
+	return v.pathShapeOf(p, p)
+}
+
+// pathShapeOf is pathShape, reporting each problem as who's.
+func (v *validator) pathShapeOf(who, p string) bool {
 	if p == "" {
-		v.add(p, RulePath, "path is required")
+		v.add(who, RulePath, "path is required")
 		return false
 	}
 	ok := true
 	if !pathShape.MatchString(p) {
-		v.add(p, RulePath, "must match %s", pathShape)
+		v.add(who, RulePath, "must match %s", pathShape)
 		ok = false
 	}
 	if strings.Contains(p, "..") {
-		v.add(p, RulePath, "must not contain ..")
+		v.add(who, RulePath, "must not contain ..")
 		ok = false
 	}
 	if !strings.HasPrefix(p, "/") {
@@ -241,7 +269,7 @@ func (v *validator) pathShape(p string) bool {
 	params := map[string]bool{}
 	for _, seg := range strings.Split(p[1:], "/") {
 		if seg == "" {
-			v.add(p, RulePath, "has an empty segment")
+			v.add(who, RulePath, "has an empty segment")
 			ok = false
 			continue
 		}
@@ -250,12 +278,12 @@ func (v *validator) pathShape(p string) bool {
 		}
 		m := paramSegment.FindStringSubmatch(seg)
 		if m == nil {
-			v.add(p, RulePath, "segment %q: a parameter must be a full segment {name}, name matching \\w+", seg)
+			v.add(who, RulePath, "segment %q: a parameter must be a full segment {name}, name matching \\w+", seg)
 			ok = false
 			continue
 		}
 		if params[m[1]] {
-			v.add(p, RulePath, "parameter {%s} appears twice", m[1])
+			v.add(who, RulePath, "parameter {%s} appears twice", m[1])
 			ok = false
 		}
 		params[m[1]] = true
@@ -288,6 +316,10 @@ func register(mux *http.ServeMux, pattern string) (err error) {
 // WaitIDPattern is the default pattern of a path parameter a reply
 // endpoint uses in reply.to, since wait ids contain dots.
 const WaitIDPattern = `[A-Za-z0-9._-]{1,128}`
+
+// RunIDPattern is the default pattern of a path parameter a status
+// endpoint uses in status.run, since run ids contain dots.
+const RunIDPattern = `[A-Za-z0-9._-]{1,128}`
 
 // eventNameRE is decree's event-name pattern, which a literal reply.event
 // must match.
@@ -328,16 +360,65 @@ func (v *validator) endpoint(e Endpoint) {
 		v.replyEndpoint(e, params)
 	case ActionRead:
 		v.readEndpoint(e, params)
+	case ActionStatus:
+		v.statusEndpoint(e, params)
 	case "event":
 		v.add(e.Path, RuleConfig, "action: event is now action: reply, which runs decree reply; use action: reply")
 	default:
-		v.add(e.Path, RuleConfig, "action: %q is not emit, reply or read", e.Action)
+		v.add(e.Path, RuleConfig, "action: %q is not emit, reply, read or status", e.Action)
+	}
+}
+
+// statusEndpoint checks a status endpoint: status.run is set, its
+// placeholders are parameters of the path and every parameter is used.
+// It takes no body, and none of the other actions' keys.
+func (v *validator) statusEndpoint(e Endpoint, params map[string]bool) {
+	v.statusExclusive(e)
+	if e.Body != "" {
+		v.add(e.Path, RuleConfig, "body is not allowed with action: status, which answers GET and HEAD")
+	}
+	if e.Status == nil {
+		v.add(e.Path, RuleConfig, "action: status requires status: { run: '{{id}}' }")
+		return
+	}
+	if e.Status.Run == "" {
+		v.add(e.Path, RuleConfig, "status.run is required with action: status")
+	}
+	used := map[string]bool{}
+	for _, m := range placeholderRE.FindAllStringSubmatch(e.Status.Run, -1) {
+		if !params[m[1]] {
+			v.add(e.Path, RulePlaceholders, "status.run: {{%s}} is not a parameter of the path", m[1])
+		}
+		used[m[1]] = true
+	}
+	for _, name := range PathParams(e.Path) {
+		if !used[name] {
+			v.add(e.Path, RulePlaceholders, "parameter {%s} is not used in status.run", name)
+		}
+	}
+}
+
+// statusExclusive reports the keys of the other actions on a status
+// endpoint.
+func (v *validator) statusExclusive(e Endpoint) {
+	name := e.Name()
+	if e.Message != nil {
+		v.add(name, RuleConfig, "message is not allowed with action: status, which queues nothing")
+	}
+	if e.Reply != nil {
+		v.add(name, RuleConfig, "reply is not allowed with action: status, which replies to nothing")
+	}
+	if e.Read != nil {
+		v.add(name, RuleConfig, "read is not allowed with action: status; serving a machine's state/ is action: read")
 	}
 }
 
 // replyEndpoint checks the shape of a reply endpoint. Which runs are
 // waiting changes over time, so nothing else is checked at startup.
 func (v *validator) replyEndpoint(e Endpoint, params map[string]bool) {
+	if e.Status != nil {
+		v.add(e.Path, RuleConfig, "status is not allowed with action: reply; a run's status is action: status")
+	}
 	if e.Message != nil {
 		v.add(e.Path, RuleConfig, "message is not allowed with action: reply, which sends reply: { to, event }; an endpoint that queues a message is action: emit (the default)")
 	}
@@ -392,6 +473,9 @@ func (v *validator) readEndpoint(e Endpoint, params map[string]bool) {
 	if e.Body != "" {
 		v.add(e.Path, RuleConfig, "body is not allowed with action: read, which answers GET and HEAD")
 	}
+	if e.Status != nil {
+		v.add(e.Path, RuleConfig, "status is not allowed with action: read; a run's status is action: status")
+	}
 	if e.Read == nil {
 		v.add(e.Path, RuleMachine, "action: read requires read: { machine, path }")
 		return
@@ -427,6 +511,9 @@ func (v *validator) readEndpoint(e Endpoint, params map[string]bool) {
 
 // emitEndpoint runs steps 3–5 for an emit endpoint.
 func (v *validator) emitEndpoint(e Endpoint, params map[string]bool) {
+	if e.Status != nil {
+		v.add(e.Path, RuleConfig, "status is not allowed with action: emit; a run's status is action: status")
+	}
 	if e.Reply != nil {
 		v.add(e.Path, RuleConfig, "reply is not allowed with action: emit, which queues message: { machine, params }; an endpoint that replies to a waiting run is action: reply")
 	}
@@ -478,12 +565,12 @@ func (v *validator) emitEndpoint(e Endpoint, params map[string]bool) {
 			continue // reported in step 3
 		}
 		if p.Value.Tag == "!!str" && placeholderRE.MatchString(p.Value.Value) {
-			if spec.Type != "string" {
-				v.add(e.Path, RuleParams, "params.%s: a value with a placeholder requires string data, and %s is %s", p.Key, p.Key, spec.Type)
-			}
+			// Converted to the data's type per request (SPEC.md §4 step 6);
+			// a value that does not convert is a 400.
 			continue
 		}
-		if got := scalarType(p.Value); got != spec.Type {
+		got := scalarType(p.Value)
+		if got != spec.Type && !(spec.Type == "number" && (got == "int" || got == "float")) {
 			v.add(e.Path, RuleParams, "params.%s: %s is %s, the value is %s", p.Key, p.Key, spec.Type, got)
 		}
 	}
@@ -549,6 +636,20 @@ func loadMachine(projectDir, name string) *machineData {
 	return &machineData{Data: doc.Data}
 }
 
+// MachineTypes returns the type of each entry of a machine's data, as its
+// machine.yml in the project gives it: string, int, number or bool.
+func MachineTypes(projectDir, machine string) (map[string]string, error) {
+	md := loadMachine(projectDir, machine)
+	if md.err != "" {
+		return nil, errors.New(md.err)
+	}
+	out := make(map[string]string, len(md.Data))
+	for k, d := range md.Data {
+		out[k] = d.Type
+	}
+	return out, nil
+}
+
 // scalarType names the decree type of a YAML scalar.
 func scalarType(n *yaml.Node) string {
 	switch n.Tag {
@@ -591,12 +692,36 @@ func (v *validator) secrets() {
 		users[env] = append(users[env], who)
 	}
 	for _, e := range v.c.Endpoints {
+		if e.NATS != nil {
+			continue // NATS endpoints take no bearer secret
+		}
 		env := e.EffectiveSecretEnv(v.c)
 		if env == "" {
 			v.add(e.Path, RuleSecrets, "no secret_env, and the top-level secret_env is empty")
 			continue
 		}
 		use(env, e.Path)
+	}
+	if m := v.c.MCP; m != nil {
+		if m.SecretEnv == "" {
+			v.add(MCPName, RuleSecrets, "secret_env is empty")
+		} else {
+			use(m.SecretEnv, MCPName)
+		}
+	}
+	if n := v.c.NATS; n != nil {
+		for _, f := range []struct{ key, env string }{{"nats.creds_env", n.CredsEnv}, {"nats.nkey_env", n.NkeyEnv}} {
+			if f.env == "" {
+				continue
+			}
+			val, set := os.LookupEnv(f.env)
+			switch {
+			case !set:
+				v.add("", RuleSecrets, "%s: %s is not set", f.key, f.env)
+			case strings.TrimSpace(val) == "":
+				v.add("", RuleSecrets, "%s: %s is blank", f.key, f.env)
+			}
+		}
 	}
 	for _, env := range order {
 		val, set := os.LookupEnv(env)
@@ -626,6 +751,37 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
+// ConvertParam is a param's text as the JSON value of typ, the type the
+// machine's data gives it, as `decree emit --param` converts it: an int
+// parses as a 64-bit decimal, a number as an int or else a finite float, a
+// bool as true or false; a string, or a param the machine does not type,
+// stays a string. ok is false when text does not convert.
+func ConvertParam(typ, text string) (v any, ok bool) {
+	switch typ {
+	case "int":
+		i, err := strconv.ParseInt(text, 10, 64)
+		return i, err == nil
+	case "number":
+		if i, err := strconv.ParseInt(text, 10, 64); err == nil {
+			return i, true
+		}
+		f, err := strconv.ParseFloat(text, 64)
+		if err != nil || math.IsInf(f, 0) || math.IsNaN(f) {
+			return nil, false
+		}
+		return f, true
+	case "bool":
+		switch text {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
+		return nil, false
+	}
+	return text, true
+}
+
 // Substitute replaces each {{name}} placeholder in s with values[name], in
 // one pass: a substituted value is never expanded again.
 func Substitute(s string, values map[string]string) string {
@@ -635,8 +791,10 @@ func Substitute(s string, values map[string]string) string {
 }
 
 // ParamText is the text of a validated `params` value as decree's
-// `--param <key>=<value>` takes it: a string as written, an int in decimal
-// and a bool as true or false. template is whether it holds placeholders.
+// `--param <key>=<value>` takes it: a string as written, an int in
+// decimal, a float as Go's shortest form and a bool as true or false.
+// template is whether it holds placeholders. ConvertParam turns it into
+// the value of its data's type.
 func ParamText(n *yaml.Node) (text string, template bool, err error) {
 	if n.Kind != yaml.ScalarNode {
 		return "", false, fmt.Errorf("not a scalar")
@@ -656,6 +814,12 @@ func ParamText(n *yaml.Node) (text string, template bool, err error) {
 			return "", false, err
 		}
 		return strconv.FormatBool(b), false, nil
+	case "!!float":
+		var f float64
+		if err := n.Decode(&f); err != nil {
+			return "", false, err
+		}
+		return strconv.FormatFloat(f, 'g', -1, 64), false, nil
 	}
-	return "", false, fmt.Errorf("a %s value is not a string, int or bool", scalarType(n))
+	return "", false, fmt.Errorf("a %s value is not a string, int, number or bool", scalarType(n))
 }

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Replace with what an approval does; the reply, with its note, is in $DECREE_RECEIVED.
+set -e
+cat "$DECREE_RECEIVED"

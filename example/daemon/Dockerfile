@@ -2,7 +2,7 @@
 # The daemon runs your machines' scripts, so this image is yours to fill in
 # with whatever they need; this one has only bash, curl, git and CA certificates.
 
-ARG DECREE_TAG=v0.6.0
+ARG DECREE_TAG=v0.6.3
 
 FROM ubuntu:24.04
 ARG DECREE_TAG
@@ -16,7 +16,9 @@ RUN curl -fsSL -o /tmp/install.sh "https://github.com/jtmckay/decree/releases/do
 # Your scripts' tools go here, for example:
 # RUN apt-get update && apt-get install -y --no-install-recommends jq && rm -rf /var/lib/apt/lists/*
 WORKDIR /project
-# The ubuntu user, uid 1000; compose.yml sets the owner of the project.
+# The ubuntu user, uid 1000; compose.yml sets the owner of the project. It
+# serves .decree/daemon.sock with inbox/'s owner and group, so decree-go,
+# running as the same uid/gid, can connect.
 USER ubuntu
 ENTRYPOINT ["decree", "daemon"]
 CMD ["--interval", "2s"]

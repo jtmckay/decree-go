@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
-	"github.com/jtmckay/decree-go-rest/internal/decreetest"
+	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
 const (
@@ -54,12 +54,12 @@ func write(t *testing.T, path, content string) {
 	}
 }
 
-// exampleProject copies example/.decree/decree-go-rest.yml into a temp project that
+// exampleProject copies example/.decree/decree-go.yml into a temp project that
 // holds the machines it names, puts a stub decree on PATH, sets the
 // secrets, and returns the config path and the stub.
 func exampleProject(t *testing.T) (string, *decreetest.Stub) {
 	t.Helper()
-	example, err := os.ReadFile("../../example/.decree/decree-go-rest.yml")
+	example, err := os.ReadFile("../../example/.decree/decree-go.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,16 +67,16 @@ func exampleProject(t *testing.T) (string, *decreetest.Stub) {
 	write(t, config.MachineFile(proj, "notify"), notifyMachine)
 	write(t, config.MachineFile(proj, "comfy_image"), comfyMachine)
 	write(t, config.MachineFile(proj, "gpu_lease"), leaseMachine)
-	path := filepath.Join(proj, "decree-go-rest.yml")
+	path := filepath.Join(proj, "decree-go.yml")
 	// The tests supervise a stub daemon; the example leaves it to its own container.
 	write(t, path, strings.Replace(string(example), "enabled: false ", "enabled: true ", 1))
 	stub := decreetest.New(t)
 	stub.OnPath(t)
 	t.Setenv(config.ListenEnv, "")
-	t.Setenv("DECREE_GO_REST_SECRET", strings.Repeat("a", 64))
+	t.Setenv("DECREE_GO_SECRET", strings.Repeat("a", 64))
 	t.Setenv("COMFY_SECRET", strings.Repeat("b", 32))
-	t.Setenv("DECREE_GO_REST_APPROVE_SECRET", strings.Repeat("c", 40))
-	t.Setenv("DECREE_GO_REST_READ_SECRET", strings.Repeat("r", 40))
+	t.Setenv("DECREE_GO_APPROVE_SECRET", strings.Repeat("c", 40))
+	t.Setenv("DECREE_GO_READ_SECRET", strings.Repeat("r", 40))
 	t.Setenv(config.OpenAPIEnv, "")
 	t.Setenv(config.DaemonEnv, "")
 	return path, stub
@@ -91,12 +91,24 @@ func runCLI(args ...string) (code int, stdout, stderr string) {
 func TestCheckExampleOK(t *testing.T) {
 	path, stub := exampleProject(t)
 	code, out, errOut := runCLI("-check", "-config", path)
-	if code != 0 || out != "config ok: 5 endpoints\n" {
-		t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and \"config ok: 5 endpoints\"", code, out, errOut)
+	if code != 0 || out != "config ok: 6 endpoints\n" {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want 0 and \"config ok: 6 endpoints\"", code, out, errOut)
 	}
 	if calls := stub.Calls(t); len(calls) != 2 {
 		t.Errorf("decree calls = %q, want --version and check", calls)
 	}
+}
+
+// TestAcceptanceCheckOldDecree is the acceptance criterion: with decree
+// 0.6.2 on PATH, -check exits 1, naming 0.6.2 and 0.6.3.
+func TestAcceptanceCheckOldDecree(t *testing.T) {
+	path, stub := exampleProject(t)
+	stub.SetVersion(t, "decree 0.6.2")
+	code, out, errOut := runCLI("-check", "-config", path)
+	if code != 1 || !strings.Contains(errOut, "0.6.2") || !strings.Contains(errOut, "0.6.3") {
+		t.Fatalf("exit %d, stdout %q, stderr %q; want 1 naming 0.6.2 and 0.6.3", code, out, errOut)
+	}
+	t.Logf("stderr: %s", errOut)
 }
 
 func TestCheckDefaultConfigPath(t *testing.T) {
@@ -109,7 +121,7 @@ func TestCheckDefaultConfigPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chdir(wd)
-	if code, out, errOut := runCLI("-check"); code != 0 || out != "config ok: 5 endpoints\n" {
+	if code, out, errOut := runCLI("-check"); code != 0 || out != "config ok: 6 endpoints\n" {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, errOut)
 	}
 }
@@ -167,7 +179,7 @@ func TestCheckUnreadableConfig(t *testing.T) {
 	if code != 1 || !strings.Contains(errOut, "config invalid") {
 		t.Errorf("missing file: exit %d, stderr %q", code, errOut)
 	}
-	path := filepath.Join(dir, "decree-go-rest.yml")
+	path := filepath.Join(dir, "decree-go.yml")
 	write(t, path, "endpoints: []\nlisten_on: x\n")
 	code, _, errOut = runCLI("-check", "-config", path)
 	if code != 1 || !strings.Contains(errOut, "listen_on") {
@@ -187,18 +199,18 @@ func TestCommandLine(t *testing.T) {
 	}
 }
 
-// schemaLine is the first line of example/.decree/decree-go-rest.yml, which points
-// editors at decree-go-rest.schema.json (SPEC.md §11).
-const schemaLine = "# yaml-language-server: $schema=https://raw.githubusercontent.com/jtmckay/decree-go-rest/main/decree-go-rest.schema.json\n"
+// schemaLine is the first line of example/.decree/decree-go.yml, which points
+// editors at decree-go.schema.json (SPEC.md §11).
+const schemaLine = "# yaml-language-server: $schema=https://raw.githubusercontent.com/jtmckay/decree-go/main/decree-go.schema.json\n"
 
-// TestExampleMatchesSpec keeps example/.decree/decree-go-rest.yml the example of
+// TestExampleMatchesSpec keeps example/.decree/decree-go.yml the example of
 // SPEC.md §3, below its $schema line.
 func TestExampleMatchesSpec(t *testing.T) {
 	spec, err := os.ReadFile("../../SPEC.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	example, err := os.ReadFile("../../example/.decree/decree-go-rest.yml")
+	example, err := os.ReadFile("../../example/.decree/decree-go.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,16 +223,16 @@ func TestExampleMatchesSpec(t *testing.T) {
 	s = s[:strings.Index(s, "```")]
 	rest, ok := strings.CutPrefix(string(example), schemaLine)
 	if !ok {
-		t.Errorf("example/.decree/decree-go-rest.yml does not start with %q", schemaLine)
+		t.Errorf("example/.decree/decree-go.yml does not start with %q", schemaLine)
 	}
 	if s != rest {
-		t.Errorf("example/.decree/decree-go-rest.yml differs from SPEC.md §3's example")
+		t.Errorf("example/.decree/decree-go.yml differs from SPEC.md §3's example")
 	}
 }
 
 // TestStartupRejectsReservedPaths: a configured path that is, or is
 // under, /healthz or /openapi.json is a startup error, for -check and for
-// serving alike, whatever DECREE_GO_REST_OPENAPI says (SPEC.md §7).
+// serving alike, whatever DECREE_GO_OPENAPI says (SPEC.md §7).
 func TestStartupRejectsReservedPaths(t *testing.T) {
 	path, _ := exampleProject(t)
 	write(t, path, `project: .
@@ -346,17 +358,17 @@ func TestCheckActionEvent(t *testing.T) {
 	}
 }
 
-// TestVersionFlag: -version prints decree-go-rest's version and exits 0, the
+// TestVersionFlag: -version prints decree-go's version and exits 0, the
 // linker's version first.
 func TestVersionFlag(t *testing.T) {
 	code, out, _ := runCLI("-version")
-	if code != 0 || !strings.HasPrefix(out, "decree-go-rest ") || strings.TrimSpace(out) == "decree-go-rest" {
+	if code != 0 || !strings.HasPrefix(out, "decree-go ") || strings.TrimSpace(out) == "decree-go" {
 		t.Errorf("-version: exit %d, stdout %q", code, out)
 	}
 	old := version
 	version = "v1.2.3"
 	defer func() { version = old }()
-	if code, out, _ := runCLI("-version", "-check"); code != 0 || out != "decree-go-rest v1.2.3\n" {
+	if code, out, _ := runCLI("-version", "-check"); code != 0 || out != "decree-go v1.2.3\n" {
 		t.Errorf("-version with a linker version: exit %d, stdout %q", code, out)
 	}
 }
@@ -423,5 +435,5 @@ func TestAcceptanceCheckReadErrors(t *testing.T) {
 			t.Errorf("stderr lacks %q:\n%s", w, errOut)
 		}
 	}
-	fmt.Printf("evidence: decree-go-rest -check exit %d:\n%s", code, errOut)
+	fmt.Printf("evidence: decree-go -check exit %d:\n%s", code, errOut)
 }

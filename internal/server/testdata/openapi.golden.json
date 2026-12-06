@@ -1,14 +1,14 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, or serves files from one machine's state/ folder, read-only.",
-    "title": "decree-go-rest",
+    "description": "The HTTP front door of a decree project: each endpoint queues a decree message, replies to a run waiting in a reply state, answers one run's status, or serves files from one machine's state/ folder, read-only.",
+    "title": "decree-go",
     "version": "1"
   },
   "paths": {
     "/approve/{wait_id}": {
       "post": {
-        "description": "Runs `decree reply {{wait_id}} approve [-m=<note>] --format json`, with the body as the note. Authenticated with its own bearer secret.",
+        "description": "Sends decree's socket a reply to {{wait_id}} with event approve, with the body as the note. Authenticated with its own bearer secret.",
         "parameters": [
           {
             "in": "path",
@@ -29,11 +29,11 @@
               }
             }
           },
-          "description": "The optional note, passed unchanged, of at most 262144 bytes.",
+          "description": "The optional note, passed unchanged, UTF-8 text of at most 262144 bytes.",
           "required": false
         },
         "responses": {
-          "201": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
@@ -41,7 +41,7 @@
                 }
               }
             },
-            "description": "The reply is queued."
+            "description": "decree owns the reply: it is on disk, queued for the run."
           },
           "400": {
             "content": {
@@ -51,7 +51,7 @@
                 }
               }
             },
-            "description": "A parameter outside its pattern, a note that breaks the endpoint's body rule, or a note holding a NUL byte."
+            "description": "A parameter outside its pattern, or a note that breaks the endpoint's body rule or is not UTF-8."
           },
           "401": {
             "content": {
@@ -71,7 +71,7 @@
                 }
               }
             },
-            "description": "The run is not waiting, or does not accept the event."
+            "description": "decree refused the reply: the run is not waiting, does not accept the event, or already has a reply."
           },
           "413": {
             "content": {
@@ -101,7 +101,7 @@
               }
             }
           },
-          "500": {
+          "503": {
             "content": {
               "application/json": {
                 "schema": {
@@ -109,7 +109,15 @@
                 }
               }
             },
-            "description": "decree could not queue the reply."
+            "description": "decree is not reachable or did not answer: nothing is queued; try again.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again: 1.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -122,7 +130,7 @@
     },
     "/comfy/{type}/{name}": {
       "post": {
-        "description": "Runs `decree emit --machine comfy_image`, with the body on stdin. Authenticated with its own bearer secret.",
+        "description": "Sends decree's socket an emit for machine comfy_image, with each param converted to the type of the machine's data and the body as the message body. Authenticated with its own bearer secret.",
         "parameters": [
           {
             "in": "path",
@@ -143,6 +151,18 @@
               "pattern": "^(?:[A-Za-z0-9_.-]+)$",
               "type": "string"
             }
+          },
+          {
+            "description": "The caller's name for the request, 1 to 255 printable ASCII characters, that fit decree's limit of 255 once sent as http:<endpoint path>:<key>. A repeat within 24 hours queues nothing and answers the first 202 and id.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[ -~]+$",
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -153,11 +173,11 @@
               }
             }
           },
-          "description": "The message body, opaque text of at most 262144 bytes; it must not be blank.",
+          "description": "The message body, opaque UTF-8 text of at most 262144 bytes; it must not be blank.",
           "required": true
         },
         "responses": {
-          "201": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
@@ -165,7 +185,15 @@
                 }
               }
             },
-            "description": "The message is queued."
+            "description": "decree owns the message: it is on disk, queued for the machine. A repeat of an Idempotency-Key answers the first message's id.",
+            "headers": {
+              "Idempotency-Key": {
+                "description": "The request's Idempotency-Key, echoed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -175,7 +203,7 @@
                 }
               }
             },
-            "description": "A parameter outside its pattern, a body that breaks the endpoint's body rule, or a message decree rejected."
+            "description": "A parameter outside its pattern, a param that does not convert to its data's type, a body that breaks the endpoint's body rule or is not UTF-8, a bad Idempotency-Key, or a message decree rejected."
           },
           "401": {
             "content": {
@@ -215,7 +243,7 @@
               }
             }
           },
-          "500": {
+          "503": {
             "content": {
               "application/json": {
                 "schema": {
@@ -223,7 +251,15 @@
                 }
               }
             },
-            "description": "decree could not queue the message."
+            "description": "The machine's queue is full, or decree is not reachable or did not answer: nothing is queued; try again.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again: 1.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -245,7 +281,7 @@
                 }
               }
             },
-            "description": "The daemon runs, or is disabled, and the config loaded."
+            "description": "The daemon runs, or is disabled; decree's socket is connected and ready, and NATS connected when configured, or the start-up grace period lasts; and the config loaded."
           },
           "503": {
             "content": {
@@ -255,7 +291,7 @@
                 }
               }
             },
-            "description": "The daemon is enabled but not running, or the last config reload failed."
+            "description": "The daemon is enabled but not running, decree's socket is not connected and ready, or NATS not connected, after the start-up grace period, or the last config reload failed."
           }
         },
         "security": [],
@@ -560,107 +596,17 @@
     },
     "/notify": {
       "post": {
-        "description": "Runs `decree emit --machine notify`, with the body on stdin. Authenticated with the default bearer secret.",
-        "requestBody": {
-          "content": {
-            "text/plain": {
-              "schema": {
-                "type": "string"
-              }
-            }
-          },
-          "description": "The message body, opaque text of at most 262144 bytes; it must not be blank.",
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Message"
-                }
-              }
-            },
-            "description": "The message is queued."
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "A parameter outside its pattern, a body that breaks the endpoint's body rule, or a message decree rejected."
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "A missing or wrong bearer secret."
-          },
-          "413": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "A body larger than 262144 bytes."
-          },
-          "429": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "A rate budget is exhausted.",
-            "headers": {
-              "Retry-After": {
-                "description": "Seconds until the budget's window ends.",
-                "schema": {
-                  "type": "integer"
-                }
-              }
-            }
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "decree could not queue the message."
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ],
-        "summary": "Queue a message for machine notify"
-      }
-    },
-    "/notify/{title}": {
-      "post": {
-        "description": "Runs `decree emit --machine notify`, with the body on stdin. Authenticated with the default bearer secret.",
+        "description": "Sends decree's socket an emit for machine notify, with each param converted to the type of the machine's data and the body as the message body. Authenticated with the default bearer secret.",
         "parameters": [
           {
-            "in": "path",
-            "name": "title",
-            "required": true,
+            "description": "The caller's name for the request, 1 to 255 printable ASCII characters, that fit decree's limit of 255 once sent as http:<endpoint path>:<key>. A repeat within 24 hours queues nothing and answers the first 202 and id.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
             "schema": {
-              "maxLength": 200,
-              "pattern": "^(?:[A-Za-z0-9 _.-]{1,80})$",
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[ -~]+$",
               "type": "string"
             }
           }
@@ -673,11 +619,11 @@
               }
             }
           },
-          "description": "The message body, opaque text of at most 262144 bytes; it must not be blank.",
+          "description": "The message body, opaque UTF-8 text of at most 262144 bytes; it must not be blank.",
           "required": true
         },
         "responses": {
-          "201": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
@@ -685,7 +631,15 @@
                 }
               }
             },
-            "description": "The message is queued."
+            "description": "decree owns the message: it is on disk, queued for the machine. A repeat of an Idempotency-Key answers the first message's id.",
+            "headers": {
+              "Idempotency-Key": {
+                "description": "The request's Idempotency-Key, echoed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -695,7 +649,7 @@
                 }
               }
             },
-            "description": "A parameter outside its pattern, a body that breaks the endpoint's body rule, or a message decree rejected."
+            "description": "A parameter outside its pattern, a param that does not convert to its data's type, a body that breaks the endpoint's body rule or is not UTF-8, a bad Idempotency-Key, or a message decree rejected."
           },
           "401": {
             "content": {
@@ -735,7 +689,7 @@
               }
             }
           },
-          "500": {
+          "503": {
             "content": {
               "application/json": {
                 "schema": {
@@ -743,7 +697,147 @@
                 }
               }
             },
-            "description": "decree could not queue the message."
+            "description": "The machine's queue is full, or decree is not reachable or did not answer: nothing is queued; try again.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again: 1.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Queue a message for machine notify"
+      }
+    },
+    "/notify/{title}": {
+      "post": {
+        "description": "Sends decree's socket an emit for machine notify, with each param converted to the type of the machine's data and the body as the message body. Authenticated with the default bearer secret.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "title",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "pattern": "^(?:[A-Za-z0-9 _.-]{1,80})$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The caller's name for the request, 1 to 255 printable ASCII characters, that fit decree's limit of 255 once sent as http:<endpoint path>:<key>. A repeat within 24 hours queues nothing and answers the first 202 and id.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[ -~]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "The message body, opaque UTF-8 text of at most 262144 bytes; it must not be blank.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            },
+            "description": "decree owns the message: it is on disk, queued for the machine. A repeat of an Idempotency-Key answers the first message's id.",
+            "headers": {
+              "Idempotency-Key": {
+                "description": "The request's Idempotency-Key, echoed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A parameter outside its pattern, a param that does not convert to its data's type, a body that breaks the endpoint's body rule or is not UTF-8, a bad Idempotency-Key, or a message decree rejected."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A missing or wrong bearer secret."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A body larger than 262144 bytes."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A rate budget is exhausted.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the budget's window ends.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The machine's queue is full, or decree is not reachable or did not answer: nothing is queued; try again.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before trying again: 1.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -770,6 +864,183 @@
         },
         "security": [],
         "summary": "This document"
+      }
+    },
+    "/runs/{id}": {
+      "get": {
+        "description": "Runs `decree status {{id}} --format json`, read-only, and answers its output unchanged. Authenticated with its own bearer secret.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "pattern": "^(?:[0-9]{8}T[0-9]{6}\\.[0-9]{6}Z-[0-9a-f]{6})$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunStatus"
+                }
+              }
+            },
+            "description": "The run's status: what `decree status <id> --format json` prints, unchanged (decree's schema/v1/cli/status.schema.json, a run's derived status and its events)."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A parameter outside its pattern."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A missing or wrong bearer secret."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "decree has no such run."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A rate budget is exhausted.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the budget's window ends.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "decree status failed."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The status of run {{id}}"
+      },
+      "head": {
+        "description": "Runs `decree status {{id}} --format json`, read-only, and answers its output unchanged. Authenticated with its own bearer secret.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "pattern": "^(?:[0-9]{8}T[0-9]{6}\\.[0-9]{6}Z-[0-9a-f]{6})$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run's status: what `decree status <id> --format json` prints, unchanged (decree's schema/v1/cli/status.schema.json, a run's derived status and its events)."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A parameter outside its pattern."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A missing or wrong bearer secret."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "decree has no such run."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "A rate budget is exhausted.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds until the budget's window ends.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "decree status failed."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The status of run {{id}}, headers only"
       }
     }
   },
@@ -842,13 +1113,70 @@
             ],
             "type": "object"
           },
+          "nats": {
+            "description": "The NATS connection; present only when the config has a nats: block.",
+            "properties": {
+              "connected": {
+                "type": "boolean"
+              },
+              "since": {
+                "description": "When it connected or was lost; null before it first connected.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "connected",
+              "since"
+            ],
+            "type": "object"
+          },
           "ok": {
             "type": "boolean"
+          },
+          "socket": {
+            "properties": {
+              "connected": {
+                "type": "boolean"
+              },
+              "grace": {
+                "description": "Whether the start-up grace period (daemon.grace) lasts, during which not being connected is healthy.",
+                "type": "boolean"
+              },
+              "path": {
+                "description": "decree's socket, relative to the project: .decree/daemon.sock.",
+                "type": "string"
+              },
+              "ready": {
+                "description": "Connected, and its credits.watch succeeded, so the credit gate holds decree's counts.",
+                "type": "boolean"
+              },
+              "since": {
+                "description": "When it connected or was lost; null before it first connected.",
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "path",
+              "connected",
+              "ready",
+              "since",
+              "grace"
+            ],
+            "type": "object"
           }
         },
         "required": [
           "ok",
           "daemon",
+          "socket",
           "config"
         ],
         "type": "object"
@@ -920,15 +1248,10 @@
           "machine": {
             "description": "The machine the message names.",
             "type": "string"
-          },
-          "path": {
-            "description": "The queued file, relative to the project: .decree/inbox/<id>.md.",
-            "type": "string"
           }
         },
         "required": [
           "id",
-          "path",
           "machine"
         ],
         "type": "object"
@@ -944,10 +1267,6 @@
             "description": "The reply's message id.",
             "type": "string"
           },
-          "path": {
-            "description": "The queued file, relative to the project: .decree/inbox/<id>.md.",
-            "type": "string"
-          },
           "to": {
             "description": "The wait id of the run replied to.",
             "type": "string"
@@ -955,10 +1274,13 @@
         },
         "required": [
           "id",
-          "path",
           "to",
           "event"
         ],
+        "type": "object"
+      },
+      "RunStatus": {
+        "description": "One run's status as `decree status <id> --format json` prints it: decree's schema/v1/cli/status.schema.json, its run form.",
         "type": "object"
       }
     },

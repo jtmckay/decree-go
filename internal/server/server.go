@@ -10,11 +10,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"strings"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/decreesock"
+	"github.com/jtmckay/decree-go/internal/runstatus"
 )
 
 // ShutdownTimeout bounds how long in-flight requests may finish after
@@ -38,10 +41,11 @@ type Server struct {
 	openapi []byte
 	// reserved are the paths served besides the endpoints, /healthz first.
 	reserved []string
-	// EmitTimeout bounds each `decree emit` (SPEC.md §4 step 6).
+	// EmitTimeout bounds each emit and reply on decree's socket (SPEC.md
+	// §4 step 7).
 	EmitTimeout time.Duration
-	// Environ returns the service's environment; os.Environ by default.
-	Environ func() []string
+	// StatusTimeout bounds each `decree status` of a status endpoint.
+	StatusTimeout time.Duration
 	// Logger receives the request records and emit failures; the default
 	// logger unless a test replaces it.
 	Logger *slog.Logger
@@ -50,18 +54,53 @@ type Server struct {
 	budgets *budgets
 	// health reports for /healthz; the Live serving this Server sets it.
 	health func() health
+	// mcpRoute and mcpSecret are the MCP endpoint's path and bearer
+	// secret, and mcpState its tools, when the config has an mcp: block
+	// (SPEC.md §17).
+	mcpRoute  string
+	mcpSecret []byte
+	mcpState  *mcpState
+	// servingMCP is the mcp: block this route table serves.
+	servingMCP *config.MCP
 }
 
-// Options are the settings of the environment, read once at startup.
+// Options are the settings of the environment, read once at startup, and
+// what outlives a reload.
 type Options struct {
 	// OpenAPI serves GET /openapi.json: config.OpenAPIEnv.
 	OpenAPI bool
+	// Socket is the one client of decree's socket every write goes
+	// through, and its credit gate. Without one, emit and reply are 503s.
+	Socket *decreesock.Client
+	// MCP is the MCP server, which outlives reloads with its sessions;
+	// New creates it when the config has an mcp: block.
+	MCP *MCP
 }
 
 // New builds the route table of a validated config. Secrets are read from
 // the environment now.
 func New(c *config.Config, opts Options) (*Server, error) {
-	return newServer(c, newBudgets(c.Limits), opts)
+	if c.MCP != nil && opts.MCP == nil {
+		opts.MCP = NewMCP(decreesock.Path(c.ProjectDir))
+	}
+	s, err := newServer(c, newBudgets(c.Limits), opts)
+	if err != nil {
+		return nil, err
+	}
+	s.activateMCP()
+	return s, nil
+}
+
+// MCP is the MCP server, nil when the startup config has no mcp: block.
+// Its Run follows the run events that update subscribed resources.
+func (s *Server) MCP() *MCP { return s.opts.MCP }
+
+// activateMCP hands the MCP server this route table's tools. A Server
+// calls it once it serves: at startup, and on a reload after the swap.
+func (s *Server) activateMCP() {
+	if s.opts.MCP != nil && s.mcpState != nil {
+		s.opts.MCP.activate(s.mcpState)
+	}
 }
 
 // newServer is New with the rate budgets given, so that a reload keeps
@@ -72,17 +111,20 @@ func newServer(c *config.Config, b *budgets, opts Options) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		mux:         http.NewServeMux(),
-		decree:      bin,
-		projectDir:  c.ProjectDir,
-		maxBody:     c.Limits.MaxBodyBytes,
-		EmitTimeout: DefaultEmitTimeout,
-		Environ:     os.Environ,
-		Logger:      slog.Default(),
-		budgets:     b,
-		opts:        opts,
+		mux:           http.NewServeMux(),
+		decree:        bin,
+		projectDir:    c.ProjectDir,
+		maxBody:       c.Limits.MaxBodyBytes,
+		EmitTimeout:   DefaultEmitTimeout,
+		StatusTimeout: runstatus.DefaultTimeout,
+		Logger:        slog.Default(),
+		budgets:       b,
+		opts:          opts,
 	}
 	for _, ce := range c.Endpoints {
+		if ce.NATS != nil {
+			continue // served by the NATS ingress, not over HTTP
+		}
 		e, err := newEndpoint(c, ce)
 		if err != nil {
 			return nil, fmt.Errorf("endpoint %s: %w", ce.Path, err)
@@ -97,23 +139,31 @@ func newServer(c *config.Config, b *budgets, opts Options) (*Server, error) {
 			}
 		}
 	}
+	if err := s.handleMCP(c); err != nil {
+		return nil, err
+	}
 	if err := s.handleReserved(c); err != nil {
 		return nil, err
 	}
 	if err := handle(s.mux, "/", s.notFound); err != nil {
 		return nil, err
 	}
+	if sock := opts.Socket; sock != nil {
+		sock.SetMaxInFlight(c.Limits.MaxInFlight)
+		// HTTP and NATS endpoints draw from one count per machine.
+		sock.Watch(c.EmitMachines())
+	}
 	return s, nil
 }
 
-// Decree is the decree binary the server runs, resolved on PATH.
+// Decree is the decree binary, resolved on PATH: the supervised daemon's.
 func (s *Server) Decree() string { return s.decree }
 
 // resolveDecree finds the decree binary, as `decree --version` did during
 // validation.
 func resolveDecree(c *config.Config) (string, error) {
 	bin := c.DecreeBinary()
-	p, err := lookPath(bin)
+	p, err := exec.LookPath(bin)
 	if err != nil {
 		return "", fmt.Errorf("cannot find %s: %w", bin, err)
 	}
@@ -171,7 +221,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // and the methods that route allows, or "" when no route has the path.
 func (s *Server) allowed(r *http.Request) (route, allow string) {
 	var methods []string
-	for _, m := range []string{http.MethodGet, http.MethodPost} {
+	for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
 		probe := *r
 		probe.Method = m
 		_, pattern := s.mux.Handler(&probe)
@@ -187,6 +237,37 @@ func (s *Server) allowed(r *http.Request) (route, allow string) {
 		}
 	}
 	return route, strings.Join(methods, ", ")
+}
+
+// handleMCP registers the MCP endpoint's POST, GET and DELETE at
+// mcp.path, and builds its tools, when the config has an mcp: block and
+// the MCP server runs.
+func (s *Server) handleMCP(c *config.Config) error {
+	if c.MCP == nil || s.opts.MCP == nil {
+		return nil
+	}
+	env := c.MCP.SecretEnv
+	secret := os.Getenv(env)
+	if len(secret) < config.MinSecretLen {
+		return fmt.Errorf("mcp: secret %s is not set or shorter than %d characters", env, config.MinSecretLen)
+	}
+	s.mcpRoute, s.mcpSecret = c.MCP.Path, []byte(secret)
+	served := *c.MCP
+	s.servingMCP = &served
+	for _, pattern := range c.MCP.Routes() {
+		if err := handle(s.mux, pattern, func(w http.ResponseWriter, r *http.Request) {
+			logged(r).route = s.mcpRoute
+			s.serveMCP(w, r)
+		}); err != nil {
+			return fmt.Errorf("mcp %s: %w", c.MCP.Path, err)
+		}
+	}
+	st, err := newMCPState(c, s)
+	if err != nil {
+		return err
+	}
+	s.mcpState = st
+	return nil
 }
 
 // handleReserved registers GET /healthz, always, and GET /openapi.json

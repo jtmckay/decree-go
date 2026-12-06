@@ -1,0 +1,8 @@
+# yaml-language-server: $schema=../../schema/v1/machine.schema.json
+name: gpu_lease
+description: Hold GPU leases; an example machine whose state/ the /leases endpoint reads.
+initial: hold
+states:
+  hold:   { invoke: hold, transitions: { done: done } }
+  done:   { final: true }
+  failed: { final: true }

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
-	"github.com/jtmckay/decree-go-rest/internal/decreetest"
+	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
 const (
@@ -51,7 +51,7 @@ func write(t *testing.T, path, content string) {
 // lines pointing at proj and the stub, and loads it.
 func load(t *testing.T, proj string, stub *decreetest.Stub, body string) *config.Config {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "decree-go-rest.yml")
+	path := filepath.Join(t.TempDir(), "decree-go.yml")
 	write(t, path, "project: "+proj+"\ndecree: "+stub.Path+"\n"+body)
 	c, err := config.Load(path)
 	if err != nil {
@@ -93,7 +93,7 @@ func TestValidateRules(t *testing.T) {
 	cases := []struct {
 		name  string
 		body  string
-		env   map[string]string // set on top of DECREE_GO_REST_SECRET=goodSecret; "-" unsets
+		env   map[string]string // set on top of DECREE_GO_SECRET=goodSecret; "-" unsets
 		setup func(t *testing.T, proj string, stub *decreetest.Stub)
 		want  []want
 	}{
@@ -117,10 +117,11 @@ func TestValidateRules(t *testing.T) {
 		{name: "config: bad body", body: "endpoints:\n  - path: /notify\n    body: maybe\n    message: { machine: notify }\n",
 			want: []want{{"/notify", config.RuleConfig, `"maybe" is not required, optional or none`}}},
 		{name: "config: body none passes", body: "endpoints:\n  - path: /notify\n    body: none\n    message: { machine: notify }\n"},
-		{name: "config: zero limits", body: "daemon: { interval: 0s }\nlimits: { max_body_bytes: 0, rate_window: 0s, rate_max: 0, rate_fail_max: -1 }\n" + ok,
+		{name: "config: zero limits", body: "daemon: { interval: 0s, grace: 0s }\nlimits: { max_body_bytes: 0, rate_window: 0s, rate_max: 0, rate_fail_max: -1, max_in_flight: 0 }\n" + ok,
 			want: []want{
 				{"", config.RuleConfig, "daemon.interval"}, {"", config.RuleConfig, "max_body_bytes"},
 				{"", config.RuleConfig, "rate_window"}, {"", config.RuleConfig, "rate_max"}, {"", config.RuleConfig, "rate_fail_max"},
+				{"", config.RuleConfig, "max_in_flight"},
 			}},
 		{name: "config: project without .decree", body: ok,
 			setup: func(t *testing.T, proj string, _ *decreetest.Stub) {
@@ -221,8 +222,7 @@ func TestValidateRules(t *testing.T) {
 			want: []want{{"/notify", config.RuleParams, "urgent is bool, the value is string"}}},
 		{name: "params: null value", body: "endpoints:\n  - path: /notify\n    message: { machine: notify, params: { title: } }\n",
 			want: []want{{"/notify", config.RuleParams, "the value is null"}}},
-		{name: "params: placeholder into int", body: "endpoints:\n  - path: /n/{c}\n    message: { machine: notify, params: { count: '{{c}}' } }\n",
-			want: []want{{"/n/{c}", config.RuleParams, "requires string data, and count is int"}}},
+		{name: "params: placeholder into int, converted per request", body: "endpoints:\n  - path: /n/{c}\n    message: { machine: notify, params: { count: '{{c}}' } }\n"},
 		{name: "params: machine YAML unreadable", body: "endpoints:\n  - path: /notify\n    message: { machine: broken }\n",
 			setup: func(t *testing.T, proj string, _ *decreetest.Stub) {
 				write(t, config.MachineFile(proj, "broken"), "data: [\n")
@@ -233,7 +233,7 @@ func TestValidateRules(t *testing.T) {
 		// forbidden keys.
 		{name: "action: emit explicit", body: "endpoints:\n  - path: /notify\n    action: emit\n    message: { machine: notify }\n"},
 		{name: "action: unknown", body: "endpoints:\n  - path: /notify\n    action: answer\n    message: { machine: notify }\n",
-			want: []want{{"/notify", config.RuleConfig, `action: "answer" is not emit, reply or read`}}},
+			want: []want{{"/notify", config.RuleConfig, `action: "answer" is not emit, reply, read or status`}}},
 		{name: "action: event names action: reply", body: "endpoints:\n  - path: /approve/{w}\n    action: event\n    reply: { to: '{{w}}', event: approve }\n",
 			want: []want{{"/approve/{w}", config.RuleConfig, "action: event is now action: reply"}}},
 		{name: "action: emit without message", body: "endpoints:\n  - path: /notify\n",
@@ -272,37 +272,40 @@ func TestValidateRules(t *testing.T) {
 			want: []want{{"/approve", config.RuleConfig, `"maybe" is not required, optional or none`}}},
 
 		// Step 6: secrets.
-		{name: "secrets: default unset", body: ok, env: map[string]string{"DECREE_GO_REST_SECRET": "-"},
+		{name: "secrets: default unset", body: ok, env: map[string]string{"DECREE_GO_SECRET": "-"},
 			want: []want{
-				{"/notify", config.RuleSecrets, "DECREE_GO_REST_SECRET is not set"},
+				{"/notify", config.RuleSecrets, "DECREE_GO_SECRET is not set"},
 			}},
-		{name: "secrets: blank", body: ok, env: map[string]string{"DECREE_GO_REST_SECRET": strings.Repeat(" ", 40)},
-			want: []want{{"/notify", config.RuleSecrets, "DECREE_GO_REST_SECRET is blank"}}},
-		{name: "secrets: short", body: ok, env: map[string]string{"DECREE_GO_REST_SECRET": goodSecret[:31]},
+		{name: "secrets: blank", body: ok, env: map[string]string{"DECREE_GO_SECRET": strings.Repeat(" ", 40)},
+			want: []want{{"/notify", config.RuleSecrets, "DECREE_GO_SECRET is blank"}}},
+		{name: "secrets: short", body: ok, env: map[string]string{"DECREE_GO_SECRET": goodSecret[:31]},
 			want: []want{{"/notify", config.RuleSecrets, "is 31 characters, at least 32"}}},
 		{name: "secrets: endpoint's own unset", body: "endpoints:\n  - path: /notify\n    secret_env: OTHER_SECRET\n    message: { machine: notify }\n",
 			env: map[string]string{"OTHER_SECRET": "-"}, want: []want{{"/notify", config.RuleSecrets, "OTHER_SECRET is not set"}}},
 		{name: "secrets: default unused needs no value", body: "endpoints:\n  - path: /notify\n    secret_env: OTHER_SECRET\n    message: { machine: notify }\n",
-			env: map[string]string{"DECREE_GO_REST_SECRET": "-", "OTHER_SECRET": otherSecret}},
-		{name: "secrets: custom default name", body: "secret_env: MY_SECRET\n" + ok, env: map[string]string{"DECREE_GO_REST_SECRET": "-", "MY_SECRET": otherSecret}},
+			env: map[string]string{"DECREE_GO_SECRET": "-", "OTHER_SECRET": otherSecret}},
+		{name: "secrets: custom default name", body: "secret_env: MY_SECRET\n" + ok, env: map[string]string{"DECREE_GO_SECRET": "-", "MY_SECRET": otherSecret}},
 		{name: "secrets: empty secret_env", body: "secret_env: ''\n" + ok,
 			want: []want{{"/notify", config.RuleSecrets, "no secret_env"}}},
 		{name: "secrets: reply endpoint's own, default unset", body: "endpoints:\n  - path: /approve\n    action: reply\n    secret_env: APPROVE_SECRET\n    reply: { to: r, event: approve }\n",
-			env: map[string]string{"DECREE_GO_REST_SECRET": "-", "APPROVE_SECRET": otherSecret}},
+			env: map[string]string{"DECREE_GO_SECRET": "-", "APPROVE_SECRET": otherSecret}},
 		{name: "secrets: reply endpoint's own short", body: "endpoints:\n  - path: /approve\n    action: reply\n    secret_env: APPROVE_SECRET\n    reply: { to: r, event: approve }\n",
 			env: map[string]string{"APPROVE_SECRET": goodSecret[:31]}, want: []want{{"/approve", config.RuleSecrets, "APPROVE_SECRET is 31 characters, at least 32"}}},
 
 		// Step 7: decree.
 		{name: "decree: newer version passes", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 1.0.0") }},
 		{name: "decree: 0.10 passes", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.10.1") }},
-		{name: "decree: 0.6.0 passes", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.6.0") }},
-		{name: "decree: 0.6.0 release candidate passes", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.6.0-rc.4") }},
-		{name: "decree: 0.5.0 names 0.6.0", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.5.0") },
-			want: []want{{"", config.RuleDecree, "is version 0.5.0, 0.6.0 or newer is required"}}},
-		{name: "decree: 0.5 release candidate", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.5.0-beta.13") },
-			want: []want{{"", config.RuleDecree, "is version 0.5.0-beta.13, 0.6.0 or newer is required"}}},
+		{name: "decree: 0.6.3 passes", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.6.3") }},
+		{name: "decree: 0.6.10 passes", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.6.10") }},
+		{name: "decree: 0.7.0 release candidate passes", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.7.0-rc.1") }},
+		{name: "decree: 0.6.2 names 0.6.3", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.6.2") },
+			want: []want{{"", config.RuleDecree, "is version 0.6.2, 0.6.3 or newer is required"}}},
+		{name: "decree: 0.6.3 release candidate", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.6.3-rc.1") },
+			want: []want{{"", config.RuleDecree, "is version 0.6.3-rc.1, 0.6.3 or newer is required"}}},
+		{name: "decree: 0.6.0", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.6.0") },
+			want: []want{{"", config.RuleDecree, "is version 0.6.0, 0.6.3 or newer is required"}}},
 		{name: "decree: old version", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree 0.4.9") },
-			want: []want{{"", config.RuleDecree, "is version 0.4.9, 0.6.0 or newer is required"}}},
+			want: []want{{"", config.RuleDecree, "is version 0.4.9, 0.6.3 or newer is required"}}},
 		{name: "decree: unreadable version", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetVersion(t, "decree") },
 			want: []want{{"", config.RuleDecree, "no version"}}},
 		{name: "decree: invalid project", body: ok, setup: func(t *testing.T, _ string, s *decreetest.Stub) { s.SetCheck(t, decreetest.InvalidCheck, 1) },
@@ -318,7 +321,7 @@ func TestValidateRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(config.ListenEnv, "")
-			t.Setenv("DECREE_GO_REST_SECRET", goodSecret)
+			t.Setenv("DECREE_GO_SECRET", goodSecret)
 			t.Setenv("OTHER_SECRET", "")
 			os.Unsetenv("OTHER_SECRET")
 			for k, v := range tc.env {
@@ -349,7 +352,7 @@ const replyOK = `endpoints:
 `
 
 func TestValidateReportsEveryErrorTogether(t *testing.T) {
-	t.Setenv("DECREE_GO_REST_SECRET", "short")
+	t.Setenv("DECREE_GO_SECRET", "short")
 	proj := newProject(t)
 	stub := decreetest.New(t)
 	stub.SetVersion(t, "decree 0.4.0")
@@ -376,7 +379,7 @@ func TestValidateReportsEveryErrorTogether(t *testing.T) {
 		{"/n/{t}", config.RuleSecrets, "is 5 characters"},
 		{"/m", config.RuleSecrets, "is 5 characters"},
 		{"/p", config.RuleSecrets, "is 5 characters"},
-		{"", config.RuleDecree, "0.6.0 or newer"},
+		{"", config.RuleDecree, "0.6.3 or newer"},
 	})
 	for _, e := range errs {
 		s := e.Error()
@@ -387,7 +390,7 @@ func TestValidateReportsEveryErrorTogether(t *testing.T) {
 }
 
 func TestValidateRunsDecreeInProject(t *testing.T) {
-	t.Setenv("DECREE_GO_REST_SECRET", goodSecret)
+	t.Setenv("DECREE_GO_SECRET", goodSecret)
 	proj := newProject(t)
 	stub := decreetest.New(t)
 	c := load(t, proj, stub, "endpoints:\n  - path: /notify\n    message: { machine: notify }\n")
@@ -401,7 +404,7 @@ func TestValidateRunsDecreeInProject(t *testing.T) {
 }
 
 func TestValidateSkipDecree(t *testing.T) {
-	t.Setenv("DECREE_GO_REST_SECRET", goodSecret)
+	t.Setenv("DECREE_GO_SECRET", goodSecret)
 	proj := newProject(t)
 	stub := decreetest.New(t)
 	stub.SetVersion(t, "decree 0.1.0")
@@ -415,11 +418,11 @@ func TestValidateSkipDecree(t *testing.T) {
 }
 
 func TestDecreeOnPathAndRelative(t *testing.T) {
-	t.Setenv("DECREE_GO_REST_SECRET", goodSecret)
+	t.Setenv("DECREE_GO_SECRET", goodSecret)
 	proj := newProject(t)
 	stub := decreetest.New(t)
 	stub.OnPath(t)
-	path := filepath.Join(stub.Dir, "decree-go-rest.yml")
+	path := filepath.Join(stub.Dir, "decree-go.yml")
 	ep := "endpoints:\n  - path: /notify\n    message: { machine: notify }\n"
 	for _, d := range []string{"decree", "./decree"} {
 		write(t, path, "project: "+proj+"\ndecree: "+d+"\n"+ep)
@@ -435,22 +438,71 @@ func TestDecreeOnPathAndRelative(t *testing.T) {
 
 func TestParseDecreeVersion(t *testing.T) {
 	type v struct {
-		major, minor int
-		text         string
+		version config.Version
+		text    string
 	}
 	for in, want := range map[string]v{
-		"decree 0.6.0\n":       {0, 6, "0.6.0"},
-		"decree 0.6.0-rc.4\n":  {0, 6, "0.6.0-rc.4"},
-		"decree 0.12":          {0, 12, "0.12"},
-		"decree 1.2.3-rc1":     {1, 2, "1.2.3-rc1"},
-		"decree 0.5.0 (abc12)": {0, 5, "0.5.0"},
+		"decree 0.6.3\n":       {config.Version{0, 6, 3, false}, "0.6.3"},
+		"decree 0.6.3-rc.4\n":  {config.Version{0, 6, 3, true}, "0.6.3-rc.4"},
+		"decree 0.12":          {config.Version{0, 12, 0, false}, "0.12"},
+		"decree 1.2.3-rc1":     {config.Version{1, 2, 3, true}, "1.2.3-rc1"},
+		"decree 0.5.0 (abc12)": {config.Version{0, 5, 0, false}, "0.5.0"},
 	} {
-		ma, mi, text, err := config.ParseDecreeVersion(in)
-		if err != nil || (v{ma, mi, text}) != want {
-			t.Errorf("ParseDecreeVersion(%q) = %d.%d %q, %v; want %v", in, ma, mi, text, err, want)
+		got, text, err := config.ParseDecreeVersion(in)
+		if err != nil || (v{got, text}) != want {
+			t.Errorf("ParseDecreeVersion(%q) = %v %q, %v; want %v", in, got, text, err, want)
 		}
 	}
-	if _, _, _, err := config.ParseDecreeVersion("decree"); err == nil {
+	if _, _, err := config.ParseDecreeVersion("decree"); err == nil {
 		t.Error("ParseDecreeVersion without a version succeeded")
+	}
+}
+
+func TestVersionLess(t *testing.T) {
+	min := config.MinDecreeVersion
+	for _, c := range []struct {
+		v    config.Version
+		less bool
+	}{
+		{config.Version{0, 6, 2, false}, true},
+		{config.Version{0, 6, 3, true}, true},
+		{config.Version{0, 5, 9, false}, true},
+		{config.Version{0, 6, 3, false}, false},
+		{config.Version{0, 6, 4, true}, false},
+		{config.Version{0, 7, 0, false}, false},
+		{config.Version{1, 0, 0, false}, false},
+	} {
+		if got := c.v.Less(min); got != c.less {
+			t.Errorf("%v.Less(%v) = %v, want %v", c.v, min, got, c.less)
+		}
+	}
+}
+
+func TestConvertParam(t *testing.T) {
+	for _, c := range []struct {
+		typ, text string
+		want      any
+		ok        bool
+	}{
+		{"int", "2", int64(2), true},
+		{"int", "-7", int64(-7), true},
+		{"int", "two", nil, false},
+		{"int", "2.5", nil, false},
+		{"int", "", nil, false},
+		{"int", "99999999999999999999", nil, false},
+		{"number", "2", int64(2), true},
+		{"number", "2.5", 2.5, true},
+		{"number", "inf", nil, false},
+		{"number", "NaN", nil, false},
+		{"bool", "true", true, true},
+		{"bool", "false", false, true},
+		{"bool", "True", nil, false},
+		{"string", "2", "2", true},
+		{"", "x", "x", true},
+	} {
+		got, ok := config.ConvertParam(c.typ, c.text)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("ConvertParam(%q, %q) = %#v, %v; want %#v, %v", c.typ, c.text, got, ok, c.want, c.ok)
+		}
 	}
 }

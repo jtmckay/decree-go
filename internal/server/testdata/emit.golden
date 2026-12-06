@@ -1,48 +1,15 @@
 POST /notify
-  argv "emit"
-  argv "--machine"
-  argv "notify"
-  argv "--param"
-  argv "title=Untitled"
-  argv "--param"
-  argv "priority=high"
-  argv "--format"
-  argv "json"
-  stdin "---\n---\nhello\n"
+  {"machine":"notify","params":{"priority":"high","title":"Untitled"},"body":"hello\n"}
 
 POST /notify/backup
-  argv "emit"
-  argv "--machine"
-  argv "notify"
-  argv "--param"
-  argv "title=backup"
-  argv "--param"
-  argv "priority=high"
-  argv "--format"
-  argv "json"
-  stdin "---\n---\ndisk 3 is full\n"
+  {"machine":"notify","params":{"priority":"high","title":"backup"},"body":"disk 3 is full\n"}
 
 POST /notify/disk%203.full_x-y
-  argv "emit"
-  argv "--machine"
-  argv "notify"
-  argv "--param"
-  argv "title=disk 3.full_x-y"
-  argv "--param"
-  argv "priority=high"
-  argv "--format"
-  argv "json"
-  stdin "---\n---\ntwo\nlines\n"
+  {"machine":"notify","params":{"priority":"high","title":"disk 3.full_x-y"},"body":"two\nlines\n"}
 
 POST /comfy/txt2img/cat_01.png
-  argv "emit"
-  argv "--machine"
-  argv "comfy_image"
-  argv "--param"
-  argv "workflow=txt2img"
-  argv "--param"
-  argv "output_prefix=comfy/cat_01.png"
-  argv "--format"
-  argv "json"
-  stdin "---\n---\n{\"prompt\": \"a cat\"}\n"
+  {"machine":"comfy_image","params":{"output_prefix":"comfy/cat_01.png","workflow":"txt2img"},"body":"{\"prompt\": \"a cat\"}\n"}
+
+POST /notify/keyed
+  {"machine":"notify","params":{"priority":"high","title":"keyed"},"body":"---\nmachine: other\n---\n","idempotency_key":"http:/notify/{title}:k1"}
 

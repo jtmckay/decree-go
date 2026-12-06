@@ -5,7 +5,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/jtmckay/decree-go-rest/internal/config"
+	"github.com/jtmckay/decree-go/internal/config"
+	"github.com/jtmckay/decree-go/internal/tracectx"
 )
 
 // requestRecord is what the handlers add to a request's log record.
@@ -72,7 +73,7 @@ func (s *Server) logRequest(r *http.Request, rec *requestRecord, status int, d t
 
 // traceID is the trace-id field of a valid traceparent.
 func traceID(traceparent string) string {
-	return traceparentRE.FindStringSubmatch(traceparent)[2]
+	return tracectx.TraceID(traceparent)
 }
 
 // LogRoutes writes one startup record per route: its method, its pattern,
@@ -89,9 +90,25 @@ func (s *Server) LogRoutes() {
 			s.Logger.Info("route", "method", http.MethodPost, "route", e.route, "action", e.action)
 			continue
 		}
+		if e.action == config.ActionStatus {
+			s.Logger.Info("route", "method", http.MethodGet, "route", e.route, "action", e.action)
+			continue
+		}
 		s.Logger.Info("route", "method", http.MethodPost, "route", e.route, "action", e.action, "machine", e.machine)
 	}
 	for _, p := range s.reserved {
 		s.Logger.Info("route", "method", http.MethodGet, "route", p, "reserved", true)
 	}
+}
+
+// Unwrap is the ResponseWriter it wraps, so http.ResponseController
+// reaches its Flush: the MCP endpoint streams server-sent events.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Flush sends what was written so far, when the wrapped writer can.
+func (w *statusWriter) Flush() {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	http.NewResponseController(w.ResponseWriter).Flush()
 }

@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=../../schema/v1/machine.schema.json
+# The compose example's review: a run waits in a reply state until a service
+# (or a person) answers it, over NATS on decree.reply.review, or HTTP, or MCP
+# when mcp.reply_machines names it. Up to five messages wait their turn.
+name: review
+description: Wait for an approval, then record it; an example machine with a reply state.
+concurrency: 1
+queue: 5
+initial: ask
+states:
+  ask:
+    invoke:
+      reply:
+        question: Approve this change?
+        notify: notify
+    transitions:
+      approve: { target: approved, description: Go ahead. }
+      reject:  { target: failed, description: Stop. }
+  approved:
+    invoke: record
+    transitions: { done: done }
+  done:   { final: true }
+  failed: { final: true }

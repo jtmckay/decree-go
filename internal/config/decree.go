@@ -14,13 +14,38 @@ import (
 	"time"
 )
 
-// MinDecreeVersion is the oldest decree decree-go-rest works with: 0.6.0.
-// Only major and minor are compared, so a 0.6.0 release candidate, such
-// as 0.6.0-rc.4, counts as 0.6.
-var MinDecreeVersion = [2]int{0, 6}
+// MinDecreeVersion is the oldest decree decree-go works with: 0.6.3, the
+// first whose daemon serves .decree/daemon.sock. As in semver, a
+// pre-release of it, such as 0.6.3-rc.1, is older.
+var MinDecreeVersion = Version{0, 6, 3, false}
 
-// minDecreeVersionText is MinDecreeVersion as error messages name it.
-const minDecreeVersionText = "0.6.0"
+// Version is a decree version: major, minor, patch, and whether it is a
+// pre-release (a suffix such as -rc.1).
+type Version struct {
+	Major, Minor, Patch int
+	Pre                 bool
+}
+
+// Less reports whether v is older than w.
+func (v Version) Less(w Version) bool {
+	switch {
+	case v.Major != w.Major:
+		return v.Major < w.Major
+	case v.Minor != w.Minor:
+		return v.Minor < w.Minor
+	case v.Patch != w.Patch:
+		return v.Patch < w.Patch
+	}
+	return v.Pre && !w.Pre
+}
+
+func (v Version) String() string {
+	s := fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
+	if v.Pre {
+		s += "-pre"
+	}
+	return s
+}
 
 // decreeTimeout bounds each decree command run during validation.
 const decreeTimeout = 30 * time.Second
@@ -35,23 +60,26 @@ func (c *Config) DecreeBinary() string {
 	return d
 }
 
-var versionRE = regexp.MustCompile(`(\d+)\.(\d+)(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?`)
+var versionRE = regexp.MustCompile(`(\d+)\.(\d+)(?:\.(\d+))?(-[0-9A-Za-z.-]+)?`)
 
-// ParseDecreeVersion extracts major and minor from `decree --version`
-// output such as "decree 0.6.0-rc.4", and the version as written, such as
-// "0.6.0-rc.4".
-func ParseDecreeVersion(out string) (major, minor int, text string, err error) {
+// ParseDecreeVersion extracts the version from `decree --version` output
+// such as "decree 0.6.3-rc.1", and the version as written, such as
+// "0.6.3-rc.1". A missing patch is 0.
+func ParseDecreeVersion(out string) (v Version, text string, err error) {
 	m := versionRE.FindStringSubmatch(out)
 	if m == nil {
-		return 0, 0, "", fmt.Errorf("no version in %q", strings.TrimSpace(out))
+		return Version{}, "", fmt.Errorf("no version in %q", strings.TrimSpace(out))
 	}
-	if major, err = strconv.Atoi(m[1]); err != nil {
-		return 0, 0, "", fmt.Errorf("version %q: %w", m[0], err)
+	nums := [3]int{}
+	for i, part := range m[1:4] {
+		if part == "" {
+			continue
+		}
+		if nums[i], err = strconv.Atoi(part); err != nil {
+			return Version{}, "", fmt.Errorf("version %q: %w", m[0], err)
+		}
 	}
-	if minor, err = strconv.Atoi(m[2]); err != nil {
-		return 0, 0, "", fmt.Errorf("version %q: %w", m[0], err)
-	}
-	return major, minor, m[0], nil
+	return Version{nums[0], nums[1], nums[2], m[4] != ""}, m[0], nil
 }
 
 // checkReport is `decree check --format json` (schema/v1/cli/check.schema.json).
@@ -80,13 +108,13 @@ func (v *validator) decree() {
 		v.add("", RuleDecree, "%s --version: %v", bin, err)
 		return
 	}
-	major, minor, version, err := ParseDecreeVersion(out)
+	found, version, err := ParseDecreeVersion(out)
 	if err != nil {
 		v.add("", RuleDecree, "%s --version: %v", bin, err)
 		return
 	}
-	if major < MinDecreeVersion[0] || (major == MinDecreeVersion[0] && minor < MinDecreeVersion[1]) {
-		v.add("", RuleDecree, "%s is version %s, %s or newer is required", bin, version, minDecreeVersionText)
+	if found.Less(MinDecreeVersion) {
+		v.add("", RuleDecree, "%s is version %s, %s or newer is required", bin, version, MinDecreeVersion)
 		return
 	}
 
