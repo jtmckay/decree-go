@@ -32,6 +32,7 @@ Prior art:
         stream: ORDERS
         consumer: decree-orders     # durable pull consumer, created if missing
         subject: orders.*.created   # filter subject
+        dead_letter: orders.dead    # optional
       action: emit
       emit:
         machine: fulfil
@@ -50,7 +51,7 @@ Prior art:
   - A redelivery after a lost ack is therefore queued once and acked.
 - **Errors.**
   - `-32001`: not acked. decree-go sends `InProgress` while it waits for the credits to rise, and `NakWithDelay` if they have not risen by `AckWait`.
-  - `-32602`: `Term`ed, and logged with decree's message.
+  - `-32602`: published to `dead_letter` if configured, then `Term`ed, logged with decree's message.
   - `-32603`, or the socket down: `Nak` with backoff, and nothing more is fetched until reconnected.
 - **Params from subject tokens.** A param taken from a subject token must declare a `pattern`. Config validation rejects one without a pattern, and a token that does not match is treated as `-32602`.
 - **Trace context.** `traceparent`/`tracestate` NATS headers become the emit's trace context.
@@ -87,7 +88,11 @@ Prior art:
   **When** a message is processed
   **Then** it is not acked or termed after the first answer, and it is acked after the second
 
-- **Given** a message the stub answers `-32602`
+- **Given** a message the stub answers `-32602`, and `dead_letter` set
+  **When** it is processed
+  **Then** it is published to the dead-letter subject with its headers, then termed
+
+- **Given** a message the stub answers `-32602`, and no `dead_letter`
   **When** it is processed
   **Then** it is termed, and the log has decree's message
 
