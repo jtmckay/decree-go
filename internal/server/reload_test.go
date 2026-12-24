@@ -418,3 +418,83 @@ func TestReloadEgressRestartOnly(t *testing.T) {
 		}
 	}
 }
+
+// runningLive is a Live polling a fixture of the example config, whose
+// failed reloads are retried only every retry.
+func runningLive(t *testing.T, retry time.Duration) (*fixture, *Live, *logBuffer) {
+	t.Helper()
+	f := newFixture(t, exampleConfig(t))
+	logs := captureLogs(f.srv)
+	l := f.live(t)
+	l.RetryInterval = retry
+	return f, l, logs
+}
+
+const boostMachine = `name: boost
+description: test machine
+initial: go
+data:
+  LEVEL
+states:
+  go: { invoke: go, transitions: { done: done } }
+  done: { final: true }
+`
+
+const boostEndpoint = `
+  - path: /boost/{level}
+    body: optional
+    message: { machine: boost, params: { level: "{{level}}" } }
+`
+
+// TestReloadAfterMachineChanges: a config refused because a machine is
+// missing, or lacks a param, is loaded once the machine.yml has it, with
+// the config file untouched; and a later change of the param's type
+// applies too. RetryInterval is an hour: only the watch can do it.
+func TestReloadAfterMachineChanges(t *testing.T) {
+	f, l, _ := runningLive(t, time.Hour)
+	l.runForTest(t)
+	failsWith := func(want string) {
+		t.Helper()
+		waitFor(t, "the error "+want, func() bool {
+			_, err := l.ConfigState()
+			return err != nil && strings.Contains(err.Error(), want)
+		})
+	}
+	machine := config.MachineFile(f.proj, "boost")
+
+	replaceFile(t, f.path, exampleConfig(t)+boostEndpoint, time.Now().Add(time.Minute))
+	failsWith("machine boost: no file")
+	write(t, machine, strings.Replace(boostMachine, "LEVEL", "other: { type: int, default: 1 }", 1))
+	failsWith(`machine boost has no data "level"`)
+	if h := l.health(); h.OK || h.Config.Error == nil {
+		t.Errorf("healthy with a refused config: %+v", h)
+	}
+
+	write(t, machine, strings.Replace(boostMachine, "LEVEL", "level: { type: string, default: low }", 1))
+	waitFor(t, "the reload", func() bool { _, err := l.ConfigState(); return err == nil })
+	if got := liveDo(t, l, req{path: "/boost/high", bearer: secret}); got != http.StatusAccepted {
+		t.Fatalf("/boost/high: %d, want 202", got)
+	}
+
+	// The types serve as the machine.yml now gives them.
+	write(t, machine, strings.Replace(boostMachine, "LEVEL", "level: { type: int, default: 1 }", 1))
+	waitFor(t, "level to be an int", func() bool {
+		return liveDo(t, l, req{path: "/boost/high", bearer: secret}) == http.StatusBadRequest
+	})
+}
+
+// TestReloadRetriesFailure: a config refused for what no watched file
+// holds is tried again every RetryInterval; the same error is logged once.
+func TestReloadRetriesFailure(t *testing.T) {
+	f, l, logs := runningLive(t, 20*time.Millisecond)
+	l.runForTest(t)
+	cfg := strings.Replace(exampleConfig(t), "secret_env: COMFY_SECRET", "secret_env: LATE_SECRET", 1)
+	replaceFile(t, f.path, cfg, time.Now().Add(time.Minute))
+	waitFor(t, "the failed reload", func() bool { _, err := l.ConfigState(); return err != nil })
+	time.Sleep(200 * time.Millisecond) // several retries
+	if n := strings.Count(logs.String(), "LATE_SECRET is not set"); n != 1 {
+		t.Errorf("the error is logged %d times, want once", n)
+	}
+	t.Setenv("LATE_SECRET", comfySecret)
+	waitFor(t, "the retry", func() bool { _, err := l.ConfigState(); return err == nil })
+}

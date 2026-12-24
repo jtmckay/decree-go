@@ -89,7 +89,7 @@ docker run -d --name decree-go --restart unless-stopped --stop-timeout 15 \
 
 and `decree install && decree daemon` in the project, as the same user, to serve the socket and process what it queues (decree 0.6 installs a project's plugins before the daemon runs), on the host or in a container ([below](#running-it-in-docker)). Until the daemon serves `.decree/daemon.sock`, `POST`s answer `503` with `Retry-After`, and after the first 10 s `/healthz` is unhealthy.
 
-Every key of the config, with its default, is in [SPEC.md §3](SPEC.md#3-configuration-decree-goyml) and in [`decree-go.schema.json`](decree-go.schema.json); [`example/.decree/decree-go.yml`](example/.decree/decree-go.yml) uses most of the HTTP ones, and [`example/.decree/decree-go.compose.yml`](example/.decree/decree-go.compose.yml) adds NATS and MCP. The config is reloaded when it changes, without restarting the daemon ([§8](SPEC.md#8-reloading-the-config)).
+Every key of the config, with its default, is in [SPEC.md §3](SPEC.md#3-configuration-decree-goyml) and in [`decree-go.schema.json`](decree-go.schema.json); [`example/.decree/decree-go.yml`](example/.decree/decree-go.yml) uses most of the HTTP ones, and [`example/.decree/decree-go.compose.yml`](example/.decree/decree-go.compose.yml) adds NATS and MCP. The config is reloaded when it, or the `machine.yml` of a machine it names, changes, without restarting the daemon ([§8](SPEC.md#8-reloading-the-config)).
 
 ## Endpoints
 

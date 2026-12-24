@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -194,6 +195,42 @@ func (c *Config) EmitMachines() []string {
 			out = append(out, e.Message.Machine)
 		}
 	}
+	return out
+}
+
+// Machines are the machines the config names, each once and sorted: those
+// whose machine.yml validation reads, so a reload watches them (SPEC.md
+// §8). A name validation refuses as a machine name is left out.
+func (c *Config) Machines() []string {
+	seen := map[string]bool{}
+	add := func(name string) {
+		if machineNameProblem(name) == "" {
+			seen[name] = true
+		}
+	}
+	for _, e := range c.Endpoints {
+		if e.Message != nil {
+			add(e.Message.Machine)
+		}
+		if e.Read != nil {
+			add(e.Read.Machine)
+		}
+	}
+	if c.MCP != nil {
+		for _, m := range c.MCP.ReplyMachines {
+			add(m)
+		}
+	}
+	if c.NATS != nil && c.NATS.Egress != nil {
+		for _, m := range c.NATS.Egress.Machines {
+			add(m)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for m := range seen {
+		out = append(out, m)
+	}
+	sort.Strings(out)
 	return out
 }
 

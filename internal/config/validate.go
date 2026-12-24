@@ -580,15 +580,12 @@ func (v *validator) emitEndpoint(e Endpoint, params map[string]bool) {
 // returns the machine's data, or nil when the machine is missing or
 // unreadable (and reports why).
 func (v *validator) machine(path, key, name string) *machineData {
-	switch {
-	case name == "":
+	if name == "" {
 		v.add(path, RuleMachine, "%s is required", key)
 		return nil
-	case strings.Contains(name, "{{"):
-		v.add(path, RuleMachine, "%s %q: a placeholder is not allowed in the machine", key, name)
-		return nil
-	case strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, "."):
-		v.add(path, RuleMachine, "%s %q is not a machine name", key, name)
+	}
+	if problem := machineNameProblem(name); problem != "" {
+		v.add(path, RuleMachine, "%s %q%s", key, name, problem)
 		return nil
 	}
 	md, ok := v.machines[name]
@@ -601,6 +598,20 @@ func (v *validator) machine(path, key, name string) *machineData {
 		return nil
 	}
 	return md
+}
+
+// machineNameProblem is why name cannot name a machine's folder, as it
+// follows the name in an error, or "".
+func machineNameProblem(name string) string {
+	switch {
+	case name == "":
+		return " is empty"
+	case strings.Contains(name, "{{"):
+		return ": a placeholder is not allowed in the machine"
+	case strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, "."):
+		return " is not a machine name"
+	}
+	return ""
 }
 
 type dataSpec struct {
