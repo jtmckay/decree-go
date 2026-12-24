@@ -242,7 +242,7 @@ func TestEndToEnd(t *testing.T) {
 		pidf, _ := d["pid"].(float64)
 		pid = int(pidf)
 		sock, _ := health["socket"].(map[string]any)
-		return code == http.StatusOK && sock["connected"] == true && pid > 0
+		return code == http.StatusOK && sock["ready"] == true && pid > 0
 	})
 	// decree runs only for validation and as the daemon from here on.
 	callsBefore := wrapperCalls(t, bin)

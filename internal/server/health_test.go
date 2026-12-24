@@ -286,7 +286,7 @@ func TestHealthSocket(t *testing.T) {
 	}
 
 	f.sock.Restart(t)
-	waitFor(t, "reconnected", func() bool { ok, _ := f.client.State(); return ok })
+	waitFor(t, "reconnected", f.client.Ready)
 	if code, _, _ := getHealth(t, l, http.MethodGet, "/healthz"); code != http.StatusOK {
 		t.Errorf("reconnected: %d, want 200", code)
 	}
