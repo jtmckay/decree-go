@@ -336,3 +336,57 @@ func TestStartFails(t *testing.T) {
 		t.Errorf("state %+v", st)
 	}
 }
+
+// TestGiveUp: an exit GiveUp refuses is not followed by a restart: the
+// state and the log say why, and Stop returns. Any other exit still is.
+func TestGiveUp(t *testing.T) {
+	f := newFixture(t)
+	f.sup.GiveUp = func(e Exit) string {
+		if e.Code == 7 && strings.Contains(e.Stderr, "warning") {
+			return "another daemon owns the project"
+		}
+		return ""
+	}
+	if err := f.sup.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the daemon to run", func() bool { return len(f.starts(t)) == 1 })
+	f.stub.ExitDaemon(t, 1)
+	f.clock.fire(f.clock.next(t))
+	waitFor(t, "a restart", func() bool { return len(f.starts(t)) == 2 })
+	f.stub.ExitDaemon(t, 7)
+	waitFor(t, "the supervisor to give up", func() bool { return f.sup.State().GaveUp != "" })
+	if st := f.sup.State(); st.Running || st.PID != 0 || st.GaveUp != "another daemon owns the project" {
+		t.Errorf("state %+v", st)
+	}
+	f.sup.Stop()
+	if n := len(f.starts(t)); n != 2 {
+		t.Errorf("%d starts, want 2", n)
+	}
+	if logs := f.logs.String(); !strings.Contains(logs, `"msg":"daemon exited; not restarting it"`) || !strings.Contains(logs, `"reason":"another daemon owns the project"`) {
+		t.Errorf("logs lack the reason:\n%s", logs)
+	}
+}
+
+// TestOwnedElsewhere: only decree's exit 75 with its documented words is
+// another daemon; a full queue's 75 and any other exit are not.
+func TestOwnedElsewhere(t *testing.T) {
+	for _, tc := range []struct {
+		e    Exit
+		want bool
+	}{
+		{Exit{75, "error: another daemon owns this project: pid 7; it runs every machine"}, true},
+		{Exit{75, "error: another daemon owns this project: it runs every machine"}, true},
+		{Exit{75, "error: the queue is full"}, false},
+		{Exit{1, "error: another daemon owns this project: pid 7;"}, false},
+		{Exit{-1, ""}, false},
+	} {
+		got := OwnedElsewhere(tc.e)
+		if (got != "") != tc.want {
+			t.Errorf("OwnedElsewhere(%+v) = %q, want a reason: %v", tc.e, got, tc.want)
+		}
+		if tc.want && (strings.HasPrefix(got, "error:") || !strings.Contains(got, "daemon.enabled: false")) {
+			t.Errorf("reason %q", got)
+		}
+	}
+}

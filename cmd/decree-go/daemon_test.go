@@ -395,3 +395,38 @@ func TestHealthURL(t *testing.T) {
 		t.Error("healthURL(8801) succeeded")
 	}
 }
+
+// TestDaemonOwnedElsewhere: when decree says another daemon owns the
+// project, decree-go starts it no more, keeps serving, and says why in its
+// log and in /healthz.
+func TestDaemonOwnedElsewhere(t *testing.T) {
+	path, stub := exampleProject(t)
+	stub.ConflictDaemon(t)
+	in := serve(t, path)
+	var body map[string]any
+	waitFor(t, "decree-go to give up", func() bool {
+		var code int
+		code, body = in.health(t)
+		d, _ := body["daemon"].(map[string]any)
+		return code == http.StatusServiceUnavailable && d["error"] != nil
+	})
+	if msg, _ := body["daemon"].(map[string]any)["error"].(string); !strings.Contains(msg, "pid 4242") {
+		t.Errorf("/healthz's daemon.error %q", msg)
+	}
+	time.Sleep(1500 * time.Millisecond) // past the first back-off
+	starts := 0
+	for _, c := range stub.Calls(t) {
+		if strings.Contains(c, " daemon ") {
+			starts++
+		}
+	}
+	if starts != 1 {
+		t.Errorf("the daemon was started %d times, want once", starts)
+	}
+	if code := in.terminate(t, 10*time.Second); code != 0 {
+		t.Errorf("exit %d", code)
+	}
+	if logs := in.stderr.String(); strings.Count(logs, "daemon exited; not restarting it") != 1 {
+		t.Errorf("the log does not say so once:\n%s", logs)
+	}
+}

@@ -21,6 +21,8 @@ type DaemonState struct {
 	// Since is when the daemon last started or stopped; zero before it
 	// first started.
 	Since time.Time
+	// GaveUp is why the daemon is not restarted; "" while it is supervised.
+	GaveUp string
 }
 
 // health is the body of /healthz.
@@ -66,6 +68,9 @@ type daemonHealth struct {
 	PID      *int       `json:"pid"`
 	Restarts int        `json:"restarts"`
 	Since    *time.Time `json:"since"`
+	// Error is why the daemon is not restarted; absent while it is
+	// supervised.
+	Error string `json:"error,omitempty"`
 }
 
 type configHealth struct {
@@ -101,6 +106,7 @@ func (l *Live) health() health {
 		st := l.Daemon()
 		h.Daemon.Running = st.Running
 		h.Daemon.Restarts = st.Restarts
+		h.Daemon.Error = st.GaveUp
 		if st.Running {
 			pid := st.PID
 			h.Daemon.PID = &pid

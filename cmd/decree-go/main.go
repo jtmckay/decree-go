@@ -247,13 +247,14 @@ func runServe(path string, stderr io.Writer) int {
 	var sup *daemon.Supervisor
 	if c.Daemon.Enabled {
 		sup = daemon.New(srv.Decree(), c.ProjectDir, c.Daemon.Interval.String())
+		sup.GiveUp = daemon.OwnedElsewhere
 		if err := sup.Start(); err != nil {
 			fmt.Fprintf(stderr, "decree-go: %v\n", err)
 			return 1
 		}
 		live.Daemon = func() server.DaemonState {
 			st := sup.State()
-			return server.DaemonState{Running: st.Running, PID: st.PID, Restarts: st.Restarts, Since: st.Since}
+			return server.DaemonState{Running: st.Running, PID: st.PID, Restarts: st.Restarts, Since: st.Since, GaveUp: st.GaveUp}
 		}
 	} else {
 		slog.Info("daemon disabled")

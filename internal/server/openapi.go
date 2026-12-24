@@ -423,6 +423,7 @@ var schemas = obj{
 					"pid":      obj{"type": []any{"integer", "null"}},
 					"restarts": obj{"type": "integer"},
 					"since":    obj{"type": []any{"string", "null"}, "format": "date-time"},
+					"error":    obj{"type": "string", "description": "Why the daemon is not restarted; absent while it is supervised."},
 				},
 			},
 			"socket": obj{

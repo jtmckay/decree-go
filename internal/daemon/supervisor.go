@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -44,6 +45,27 @@ type realClock struct{}
 func (realClock) Now() time.Time                         { return time.Now() }
 func (realClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
+// decree's exit when another daemon already runs this project's machines:
+// EX_TEMPFAIL, and an error that opens with conflictText. The words after
+// it, such as the other daemon's pid, are for a person, and may lack.
+const (
+	conflictCode = 75
+	conflictText = "another daemon owns this project"
+)
+
+// OwnedElsewhere is a Supervisor's GiveUp for the exit of a decree daemon
+// that found another one running the project: starting it again finds the
+// same, until a person stops one of them. It returns what decree said and
+// what to do, or "" for any other exit. An older decree, which runs a
+// second daemon beside the first, never exits so.
+func OwnedElsewhere(e Exit) string {
+	if e.Code != conflictCode || !strings.Contains(e.Stderr, conflictText) {
+		return ""
+	}
+	return strings.TrimPrefix(e.Stderr, "error: ") +
+		". decree-go will not start it again: stop the other daemon and restart decree-go, or set daemon.enabled: false to use the other one"
+}
+
 // State is what /healthz reports of the daemon (SPEC.md §7).
 type State struct {
 	Running bool
@@ -53,6 +75,17 @@ type State struct {
 	Restarts int
 	// Since is when the daemon last started or stopped.
 	Since time.Time
+	// GaveUp is why the daemon is not restarted, from GiveUp; "" while it
+	// is supervised.
+	GaveUp string
+}
+
+// Exit is how one run of the daemon ended.
+type Exit struct {
+	// Code is its exit code, or -1 when a signal ended it.
+	Code int
+	// Stderr is the last line it wrote to stderr.
+	Stderr string
 }
 
 // Supervisor runs `decree daemon --interval <interval>` in a project and
@@ -65,6 +98,11 @@ type Supervisor struct {
 	Clock Clock
 	// StopTimeout is the wait between SIGTERM and SIGKILL.
 	StopTimeout time.Duration
+	// GiveUp returns why the daemon must not be restarted after an exit
+	// that restarting cannot mend, such as another daemon owning the
+	// project, or "" to restart it. Without one, every exit is followed by
+	// a restart. Set it before Start.
+	GiveUp func(Exit) string
 
 	bin  string
 	args []string
@@ -143,6 +181,29 @@ type proc struct {
 	// exited is closed once the process has exited and err is set.
 	exited chan struct{}
 	err    error
+	// stderr holds the last line of stderr.
+	stderr *lastLine
+}
+
+// lastLine is the last non-empty line a stream wrote.
+type lastLine struct {
+	mu sync.Mutex
+	s  string
+}
+
+func (l *lastLine) set(s string) {
+	if s == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.s = s
+}
+
+func (l *lastLine) get() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.s
 }
 
 // spawn starts the daemon and records it as running. Its output is
@@ -172,11 +233,11 @@ func (s *Supervisor) spawn() (*proc, error) {
 		errR.Close()
 		return nil, fmt.Errorf("start daemon: %w", err)
 	}
-	p := &proc{cmd: cmd, pid: cmd.Process.Pid, started: s.Clock.Now(), exited: make(chan struct{})}
+	p := &proc{cmd: cmd, pid: cmd.Process.Pid, started: s.Clock.Now(), exited: make(chan struct{}), stderr: &lastLine{}}
 	var drained sync.WaitGroup
 	drained.Add(2)
-	go func() { defer drained.Done(); s.logLines(outR, "stdout") }()
-	go func() { defer drained.Done(); s.logLines(errR, "stderr") }()
+	go func() { defer drained.Done(); s.logLines(outR, "stdout", nil) }()
+	go func() { defer drained.Done(); s.logLines(errR, "stderr", p.stderr) }()
 	go func() {
 		err := cmd.Wait()
 		// The last lines are logged before the exit is, unless a child
@@ -209,8 +270,9 @@ func waitTimeout(wg *sync.WaitGroup, d time.Duration) {
 const maxLine = 64 << 10
 
 // logLines logs each line of r as one record, tagged with the stream
-// (SPEC.md §5, Logs). It closes r at EOF.
-func (s *Supervisor) logLines(r io.ReadCloser, stream string) {
+// (SPEC.md §5, Logs), and keeps the last one in last when that is not nil.
+// It closes r at EOF.
+func (s *Supervisor) logLines(r io.ReadCloser, stream string, last *lastLine) {
 	defer r.Close()
 	br := bufio.NewReaderSize(r, maxLine)
 	for {
@@ -224,6 +286,9 @@ func (s *Supervisor) logLines(r io.ReadCloser, stream string) {
 				}
 			}
 			s.Logger.Info(string(line[:n]), "source", "daemon", "stream", stream)
+			if last != nil {
+				last.set(string(line[:n]))
+			}
 		}
 		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
 			return
@@ -264,6 +329,15 @@ func (s *Supervisor) supervise(p *proc) {
 			s.state.PID = 0
 			s.state.Since = now
 			s.mu.Unlock()
+			if s.GiveUp != nil {
+				if why := s.GiveUp(Exit{Code: p.cmd.ProcessState.ExitCode(), Stderr: p.stderr.get()}); why != "" {
+					s.mu.Lock()
+					s.state.GaveUp = why
+					s.mu.Unlock()
+					s.Logger.Error("daemon exited; not restarting it", "pid", p.pid, "status", status, "reason", why)
+					return
+				}
+			}
 			delay = next(ran)
 			s.Logger.Warn("daemon exited", "pid", p.pid, "status", status, "ran", ran.String(), "restart_in", delay.String())
 		} else {

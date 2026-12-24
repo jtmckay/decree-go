@@ -49,6 +49,10 @@ daemon)
 	else
 		trap 'echo "term $$ $(date +%s.%N)" >> "$d/events.log"; exit 0' TERM
 	fi
+	if [ -e "$d/daemon.conflict" ]; then
+		cat "$d/daemon.conflict" >&2
+		exit 75
+	fi
 	echo "start $$ $(date +%s.%N)" >> "$d/events.log"
 	echo "daemon $$ polling"
 	echo "daemon $$ warning" >&2
@@ -140,6 +144,13 @@ func (s *Stub) SetDaemonIgnoreTerm(t testing.TB, ignore bool) {
 		v = "ignore"
 	}
 	s.write(t, "daemon.term", v)
+}
+
+// ConflictDaemon makes each `decree daemon` exit 75 at once, as decree's
+// does when another daemon runs the project's machines.
+func (s *Stub) ConflictDaemon(t testing.TB) {
+	t.Helper()
+	s.write(t, "daemon.conflict", "error: another daemon owns this project: pid 4242; it runs every machine, and this one would run every machine. Stop it, or give each its own machines with --machine (docs/reference/cli.md, Several processes)\n")
 }
 
 // ExitDaemon makes the running `decree daemon` exit with code, within

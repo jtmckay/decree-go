@@ -2215,6 +2215,10 @@
               "enabled": {
                 "type": "boolean"
               },
+              "error": {
+                "description": "Why the daemon is not restarted; absent while it is supervised.",
+                "type": "string"
+              },
               "pid": {
                 "type": [
                   "integer",
