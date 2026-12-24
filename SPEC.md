@@ -788,7 +788,7 @@ Every tool answers a result whose text is JSON and whose `structuredContent` is 
 
 **Which endpoints are tools.** Each HTTP `emit` or `read` endpoint that says `mcp: true` (a NATS endpoint has no path, and no tool). None is by default, whatever its `secret_env`. **Anyone holding the MCP secret can use an endpoint that sets `mcp: true`, even one that has its own secret.** When the `mcp:` block is there and no endpoint is offered, decree-go logs a warning at start and after a reload; `run_status`, the reply tools and the resources are served all the same.
 
-> **Breaking change** since decree-go for decree 0.6.3: every HTTP `emit` endpoint used to be a tool. Now none is until it says `mcp: true`, so **after an upgrade an agent's existing emit tools disappear** until you add `mcp: true` to each endpoint it should keep.
+> **Breaking change** in decree-go 0.6.4: every HTTP `emit` endpoint used to be a tool. Now none is until it says `mcp: true`, so **after an upgrade an agent's existing emit tools disappear** until you add `mcp: true` to each endpoint it should keep.
 
 **Descriptions** open with the machine's own `description`, from its `machine.yml`, and a path parameter has the `description` of each `data` entry it fills, for decree 0.6.4 or newer, whose `data` entries take one; without one, a generic text.
 

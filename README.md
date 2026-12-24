@@ -14,6 +14,8 @@ Tags: `latest` and `X.Y.Z` / `X.Y` for releases, `main` for the main branch. `li
 
 The project was called decree-go-rest until NATS and MCP front doors joined HTTP. `ghcr.io/jtmckay/decree-go-rest` is no longer published; `ghcr.io/jtmckay/decree-go` replaces it. The rename is a clean break: rename the config to `decree-go.yml` and its `DECREE_GO_REST_*` variables to `DECREE_GO_*` (as `DECREE_GO_LISTEN`), since the old names are not read ([SPEC.md §13](SPEC.md#13-differences-from-existentials-decree-webhook)).
 
+**Upgrading to 0.6.4:** no endpoint is an MCP tool until it sets `mcp: true`, so an agent's existing emit tools disappear until you add it to each endpoint the agent should keep ([MCP](#mcp)). decree 0.6.3 still works, without [what needs 0.6.4](#quick-start).
+
 ## Quick start
 
 decree-go needs **decree 0.6.3 or newer**, the first whose daemon serves `.decree/daemon.sock`; the images below ship `v0.6.4`. A status for queued runs, descriptions of params, and stopping when another daemon owns the project need 0.6.4.
@@ -349,7 +351,7 @@ mcp:
 ```
 
 - **Tools:** one per HTTP `emit` endpoint offered, named after its path (`/notify/{title}` is `notify__title`), whose input is the endpoint's path parameters (typed from the machine's `data` when a parameter is a param's whole value), `body` and `idempotency_key`; it may do no more than `POST` to the endpoint, and draws from the same credit gate. One per HTTP `read` endpoint offered, read-only: a file as its text, a directory as a listing. Tools are described by the `description` in the machine's `machine.yml`. `run_status { id }`, always. And `reply_<machine> { to, event, note? }`, only for the machines in `reply_machines`.
-- **Which endpoints are offered:** each HTTP `emit` or `read` endpoint that sets `mcp: true`; none by default, whatever its `secret_env`. **Anyone holding the MCP secret can use an endpoint that sets `mcp: true`, even one that has its own secret.** **Breaking change** since decree-go for decree 0.6.3: every HTTP `emit` endpoint used to be a tool, so after an upgrade an agent's existing emit tools disappear until you add `mcp: true` to each endpoint it should keep.
+- **Which endpoints are offered:** each HTTP `emit` or `read` endpoint that sets `mcp: true`; none by default, whatever its `secret_env`. **Anyone holding the MCP secret can use an endpoint that sets `mcp: true`, even one that has its own secret.** **Breaking change** in decree-go 0.6.4: every HTTP `emit` endpoint used to be a tool, so after an upgrade an agent's existing emit tools disappear until you add `mcp: true` to each endpoint it should keep.
 - **A tool error says whether to retry:** `"code": -32001` (`"retry": true`) for a full queue or no daemon, `-32602` (`"retry": false`) for arguments or a call decree refused. An emit that times out may have queued the message: call again with the same `idempotency_key`.
 - **Resources:** each file in `.decree/attention/` (what waits for a person, and the question it asks) at `decree://attention/<name>`, and each run's status at `decree://runs/<id>`. Subscribe to a run's resource to be told of each of its events, such as its `run_finished`.
 - **The reply allowlist is the only guard on approvals.** A `reply` state is often a person's approval, and nothing in decree stops a model from answering it, so `reply_machines` is empty by default. `reply_review` answers only runs of `review`: decree-go checks the run's machine with `decree status` first, and refuses any other run, or an unknown one, with the same message.
