@@ -5,7 +5,8 @@
 #   - a push to main pushes main and sha-<commit>;
 #   - a pull request builds the image without pushing it.
 # A tag then gets a GitHub release of the same name, with notes generated
-# from the commits since the previous tag (a pre-release for a pre-release).
+# from the commits since the previous tag (a pre-release for a pre-release),
+# below the text of .github/release-notes/<tag>.md when there is one.
 name: docker
 
 on:
@@ -73,8 +74,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - run: |
+          notes=".github/release-notes/$GITHUB_REF_NAME.md"
+          set --
+          if [ -f "$notes" ]; then set -- --notes "$(cat "$notes")"; fi
           case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes $pre
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "$@" $pre
         env:
           GH_TOKEN: ${{ github.token }}
