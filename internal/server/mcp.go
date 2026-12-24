@@ -65,7 +65,7 @@ var runIDRE = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{6}$`)
 var runIDParamRE = regexp.MustCompile(`^(?:` + config.RunIDPattern + `)$`)
 
 // mcpMaxRequestBytes bounds one HTTP request to the MCP endpoint: a body
-// of max_body_bytes, each byte escaped in JSON as \u00XX at worst, and the
+// of the largest max_body_bytes a tool takes, each byte escaped in JSON as \u00XX at worst, and the
 // rest of the message.
 func mcpMaxRequestBytes(maxBody int64) int64 {
 	return 6*maxBody + 64<<10
@@ -95,6 +95,7 @@ type MCP struct {
 type mcpState struct {
 	s       *Server
 	emits   map[string]*mcpEmit
+	reads   map[string]*mcpRead
 	replies map[string]*mcpReply
 }
 
@@ -189,38 +190,61 @@ func NewMCP(sockPath string) *MCP {
 	return m
 }
 
-// newMCPState builds the tools of c for s: one per HTTP emit endpoint and
-// one per reply machine.
+// newMCPState builds the tools of c for s: one per endpoint offered over
+// MCP and one per reply machine.
 func newMCPState(c *config.Config, s *Server) (*mcpState, error) {
-	st := &mcpState{s: s, emits: map[string]*mcpEmit{}, replies: map[string]*mcpReply{}}
+	st := &mcpState{s: s, emits: map[string]*mcpEmit{}, reads: map[string]*mcpRead{}, replies: map[string]*mcpReply{}}
 	byRoute := map[string]*endpoint{}
 	for _, e := range s.endpoints {
 		byRoute[e.route] = e
 	}
-	for _, ce := range c.MCPEmitEndpoints() {
+	for _, ce := range c.MCPEndpoints() {
 		e := byRoute[ce.Path]
 		if e == nil {
 			return nil, fmt.Errorf("mcp: endpoint %s is not served", ce.Path)
 		}
 		name := config.MCPToolName(ce.Path)
 		doc := emitSchema(e)
+		if e.action == config.ActionRead {
+			doc = readSchema(e)
+		}
 		sch, err := compileSchema(doc)
 		if err != nil {
 			return nil, fmt.Errorf("mcp: tool %s: %w", name, err)
+		}
+		if e.action == config.ActionRead {
+			st.reads[name] = &mcpRead{
+				e:      e,
+				schema: sch,
+				tool: &mcp.Tool{
+					Name:        name,
+					Description: readToolDescription(e),
+					InputSchema: doc,
+					Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+				},
+			}
+			continue
 		}
 		st.emits[name] = &mcpEmit{
 			e:      e,
 			schema: sch,
 			tool: &mcp.Tool{
 				Name: name,
-				Description: fmt.Sprintf("Queue a message for decree's machine %s, as POST %s does, and answer its run id. "+
-					"A call that times out may have queued the message: call again with the same idempotency_key, and it is queued once.", e.machine, e.route),
+				Description: withMachineDescription(fmt.Sprintf("Queue a message for decree's machine %s, as POST %s does, and answer its run id. "+
+					"A call that times out may have queued the message: call again with the same idempotency_key, and it is queued once.", e.machine, e.route), e),
 				InputSchema: doc,
 			},
 		}
 	}
 	for _, machine := range c.MCP.ReplyMachines {
 		name := config.MCPReplyToolName(machine)
+		// Validation read it already, but for a removed mcp: block, which
+		// serves until a restart (servedMCP): its machine may be gone, and
+		// only the description is lost.
+		var does string
+		if md, err := config.LoadMachine(c.ProjectDir, machine); err == nil {
+			does = md.Description
+		}
 		doc := replySchema()
 		sch, err := compileSchema(doc)
 		if err != nil {
@@ -231,13 +255,49 @@ func newMCPState(c *config.Config, s *Server) (*mcpState, error) {
 			schema:  sch,
 			tool: &mcp.Tool{
 				Name: name,
-				Description: fmt.Sprintf("Reply to a run of decree's machine %s waiting in a reply state, such as for an approval: "+
-					"it takes the event, with the note. Only runs of %s are answered.", machine, machine),
+				Description: describe(does, fmt.Sprintf("Reply to a run of decree's machine %s waiting in a reply state, such as for an approval: "+
+					"it takes the event, with the note. Only runs of %s are answered.", machine, machine)),
 				InputSchema: doc,
 			},
 		}
 	}
 	return st, nil
+}
+
+// describe is a tool's description: what the machine does, in the words of
+// its machine.yml, then how the tool works.
+func describe(machine, tool string) string {
+	if machine == "" {
+		return tool
+	}
+	if !strings.ContainsAny(machine[len(machine)-1:], ".!?") {
+		machine += "."
+	}
+	return machine + " " + tool
+}
+
+// withMachineDescription is describe for the machine of e.
+func withMachineDescription(tool string, e *endpoint) string {
+	return describe(e.machineDescription, tool)
+}
+
+// paramDescription describes path parameter name: by the description of
+// each entry of the machine's data it fills, when it has one.
+func (e *endpoint) paramDescription(name string) string {
+	placeholder := "{{" + name + "}}"
+	var parts []string
+	for _, p := range e.message {
+		desc := strings.TrimSpace(e.data[p.key].Description)
+		if !p.template || desc == "" || !strings.Contains(p.text, placeholder) {
+			continue
+		}
+		if p.text != placeholder {
+			// Only a part of the entry's value: say which one, and how.
+			desc = fmt.Sprintf("Fills %s in %s: %s", placeholder, p.text, desc)
+		}
+		parts = append(parts, desc)
+	}
+	return strings.Join(parts, " ")
 }
 
 // emitSchema is an emit tool's input: one property per path parameter,
@@ -248,15 +308,22 @@ func emitSchema(e *endpoint) map[string]any {
 	props := map[string]any{}
 	required := []any{}
 	for _, p := range e.params {
+		desc := e.paramDescription(p.name)
 		if typ := e.paramJSONType(p.name); typ != "string" {
+			if desc == "" {
+				desc = fmt.Sprintf("Path parameter {%s}, of type %s.", p.name, typ)
+			}
 			props[p.name] = map[string]any{
 				"type":        typ,
-				"description": fmt.Sprintf("Path parameter {%s}, of type %s.", p.name, typ),
+				"description": desc,
 			}
 		} else {
+			if desc == "" {
+				desc = fmt.Sprintf("Path parameter {%s}.", p.name)
+			}
 			props[p.name] = map[string]any{
 				"type":        "string",
-				"description": fmt.Sprintf("Path parameter {%s}.", p.name),
+				"description": desc,
 				"pattern":     p.re.String(),
 				"maxLength":   MaxParamBytes,
 			}
@@ -298,7 +365,7 @@ func (e *endpoint) paramJSONType(name string) string {
 			continue
 		}
 		var t string
-		switch e.types[p.key] {
+		switch e.data[p.key].Type {
 		case "int":
 			t = "integer"
 		case "number":
@@ -381,6 +448,9 @@ func (m *MCP) activate(st *mcpState) {
 	for name, t := range st.emits {
 		tools[name], handlers[name] = t.tool, m.callEmit
 	}
+	for name, t := range st.reads {
+		tools[name], handlers[name] = t.tool, m.callRead
+	}
 	for name, t := range st.replies {
 		tools[name], handlers[name] = t.tool, m.callReply
 	}
@@ -392,6 +462,8 @@ func (m *MCP) activate(st *mcpState) {
 		kind := "emit:"
 		if _, ok := st.replies[name]; ok {
 			kind = "reply:"
+		} else if _, ok := st.reads[name]; ok {
+			kind = "read:"
 		}
 		want[name] = append([]byte(kind), b...)
 	}
@@ -442,7 +514,7 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request) {
 		tooManyRequests(w, retry)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, mcpMaxRequestBytes(s.maxBody))
+	r.Body = http.MaxBytesReader(w, r.Body, mcpMaxRequestBytes(s.mcpMaxBody))
 	s.opts.MCP.ServeHTTP(w, r)
 }
 
@@ -525,6 +597,26 @@ func argText(v any) (string, bool) {
 	return "", false
 }
 
+// argValues are a call's path parameters as text, or why one is refused,
+// never repeating its value.
+func (e *endpoint) argValues(args map[string]any) (map[string]string, string) {
+	values := make(map[string]string, len(e.params))
+	for _, p := range e.params {
+		text, ok := argText(args[p.name])
+		if !ok {
+			return nil, fmt.Sprintf("parameter %s is missing", p.name)
+		}
+		if len(text) > MaxParamBytes {
+			return nil, fmt.Sprintf("parameter %s is longer than %d bytes", p.name, MaxParamBytes)
+		}
+		if !p.re.MatchString(text) {
+			return nil, fmt.Sprintf("parameter %s does not match its pattern", p.name)
+		}
+		values[p.name] = text
+	}
+	return values, ""
+}
+
 // logCall writes the one record of a tool call: the tool, its outcome and
 // the message id, never an argument (SPEC.md §9).
 func (m *MCP) logCall(tool string, start time.Time, res *mcp.CallToolResult, id string) {
@@ -560,19 +652,9 @@ func (m *MCP) callEmit(ctx context.Context, req *mcp.CallToolRequest) (res *mcp.
 	if bad != nil {
 		return bad, nil
 	}
-	values := make(map[string]string, len(e.params))
-	for _, p := range e.params {
-		text, ok := argText(args[p.name])
-		if !ok {
-			return refused(fmt.Sprintf("parameter %s is missing", p.name)), nil
-		}
-		if len(text) > MaxParamBytes {
-			return refused(fmt.Sprintf("parameter %s is longer than %d bytes", p.name, MaxParamBytes)), nil
-		}
-		if !p.re.MatchString(text) {
-			return refused(fmt.Sprintf("parameter %s does not match its pattern", p.name)), nil
-		}
-		values[p.name] = text
+	values, msg := e.argValues(args)
+	if msg != "" {
+		return refused(msg), nil
 	}
 	params, msg := e.messageParams(values)
 	if msg != "" {
@@ -580,8 +662,8 @@ func (m *MCP) callEmit(ctx context.Context, req *mcp.CallToolRequest) (res *mcp.
 	}
 	body, _ := args["body"].(string)
 	switch {
-	case int64(len(body)) > s.maxBody:
-		return refused(fmt.Sprintf("the body is larger than %d bytes", s.maxBody)), nil
+	case int64(len(body)) > e.maxBody:
+		return refused(fmt.Sprintf("the body is larger than %d bytes", e.maxBody)), nil
 	case e.body == config.BodyRequired && strings.TrimSpace(body) == "":
 		return refused("a body is required"), nil
 	case !utf8.ValidString(body):

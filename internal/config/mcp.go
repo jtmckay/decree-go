@@ -58,16 +58,44 @@ func (m *MCP) Routes() []string {
 	}
 }
 
-// MCPEmitEndpoints are the HTTP emit endpoints, each of which is an MCP
-// tool. A NATS emit endpoint has no path, so no tool.
-func (c *Config) MCPEmitEndpoints() []Endpoint {
+// OfferedOverMCP reports whether the endpoint is an MCP tool: an HTTP emit
+// or read endpoint whose mcp key is true. None is by default, whatever its
+// secret_env. A NATS endpoint has no path, so no tool.
+func (e Endpoint) OfferedOverMCP() bool {
+	switch {
+	case e.NATS != nil:
+		return false
+	case e.Action == ActionEmit && e.Message != nil, e.Action == ActionRead && e.Read != nil:
+	default:
+		return false
+	}
+	return e.MCP != nil && *e.MCP
+}
+
+// MCPEndpoints are the endpoints that are MCP tools, in config order.
+func (c *Config) MCPEndpoints() []Endpoint {
 	var out []Endpoint
 	for _, e := range c.Endpoints {
-		if e.NATS == nil && e.Action == ActionEmit && e.Message != nil {
+		if e.OfferedOverMCP() {
 			out = append(out, e)
 		}
 	}
 	return out
+}
+
+// mcpKey checks the mcp key of an endpoint that can be no tool.
+func (v *validator) mcpKey(e Endpoint) {
+	if e.MCP == nil {
+		return
+	}
+	switch {
+	case e.NATS != nil:
+		v.add(e.Name(), RuleConfig, "mcp is not allowed with nats: only an HTTP endpoint is an MCP tool")
+	case e.Action == ActionReply:
+		v.add(e.Path, RuleConfig, "mcp is not allowed with action: reply; the machines MCP may reply to are mcp.reply_machines")
+	case e.Action == ActionStatus:
+		v.add(e.Path, RuleConfig, "mcp is not allowed with action: status; MCP always offers run_status")
+	}
 }
 
 // mcp checks the mcp: block: its path (step 1, with no parameters), its
@@ -99,7 +127,7 @@ func (v *validator) mcp(mux *http.ServeMux) {
 		}
 	}
 
-	// Tool names: one per HTTP emit endpoint, run_status, and one per
+	// Tool names: one per endpoint offered, run_status, and one per
 	// reply machine, each unique.
 	owner := map[string]string{MCPRunStatusTool: "the run_status tool"}
 	claim := func(name, who string) {
@@ -116,7 +144,7 @@ func (v *validator) mcp(mux *http.ServeMux) {
 			owner[name] = who
 		}
 	}
-	for _, e := range v.c.MCPEmitEndpoints() {
+	for _, e := range v.c.MCPEndpoints() {
 		claim(MCPToolName(e.Path), "endpoint "+e.Path)
 	}
 	seen := map[string]bool{}

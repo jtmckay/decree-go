@@ -128,16 +128,16 @@ func emitOperation(c *config.Config, e config.Endpoint) obj {
 			"202": accepted,
 			"400": errorResponse("A parameter outside its pattern, a param that does not convert to its data's type, a body that breaks the endpoint's body rule or is not UTF-8, a bad Idempotency-Key, or a message decree rejected."),
 			"401": errorResponse("A missing or wrong bearer secret."),
-			"413": errorResponse(fmt.Sprintf("A body larger than %d bytes.", c.Limits.MaxBodyBytes)),
+			"413": errorResponse(fmt.Sprintf("A body larger than %d bytes.", e.BodyLimit(c))),
 			"429": rateLimited,
 			"503": unavailableResponse("The machine's queue is full, or decree is not reachable or did not answer: nothing is queued; try again."),
 		},
 	}
 	switch e.Body {
 	case config.BodyRequired:
-		op["requestBody"] = textBody(true, fmt.Sprintf("The message body, opaque UTF-8 text of at most %d bytes; it must not be blank.", c.Limits.MaxBodyBytes))
+		op["requestBody"] = textBody(true, fmt.Sprintf("The message body, opaque UTF-8 text of at most %d bytes; it must not be blank.", e.BodyLimit(c)))
 	case config.BodyOptional:
-		op["requestBody"] = textBody(false, fmt.Sprintf("The message body, opaque UTF-8 text of at most %d bytes.", c.Limits.MaxBodyBytes))
+		op["requestBody"] = textBody(false, fmt.Sprintf("The message body, opaque UTF-8 text of at most %d bytes.", e.BodyLimit(c)))
 	}
 	return op
 }
@@ -158,16 +158,16 @@ func replyOperation(c *config.Config, e config.Endpoint) obj {
 			"400": errorResponse("A parameter outside its pattern, or a note that breaks the endpoint's body rule or is not UTF-8."),
 			"401": errorResponse("A missing or wrong bearer secret."),
 			"409": errorResponse("decree refused the reply: the run is not waiting, does not accept the event, or already has a reply."),
-			"413": errorResponse(fmt.Sprintf("A note larger than %d bytes.", c.Limits.MaxBodyBytes)),
+			"413": errorResponse(fmt.Sprintf("A note larger than %d bytes.", e.BodyLimit(c))),
 			"429": rateLimited,
 			"503": unavailableResponse("decree is not reachable or did not answer: nothing is queued; try again."),
 		},
 	}
 	switch e.Body {
 	case config.BodyRequired:
-		op["requestBody"] = textBody(true, fmt.Sprintf("The note, passed unchanged, UTF-8 text of at most %d bytes; it must not be blank.", c.Limits.MaxBodyBytes))
+		op["requestBody"] = textBody(true, fmt.Sprintf("The note, passed unchanged, UTF-8 text of at most %d bytes; it must not be blank.", e.BodyLimit(c)))
 	case config.BodyOptional:
-		op["requestBody"] = textBody(false, fmt.Sprintf("The optional note, passed unchanged, UTF-8 text of at most %d bytes.", c.Limits.MaxBodyBytes))
+		op["requestBody"] = textBody(false, fmt.Sprintf("The optional note, passed unchanged, UTF-8 text of at most %d bytes.", e.BodyLimit(c)))
 	}
 	return op
 }

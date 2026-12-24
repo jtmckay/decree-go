@@ -160,6 +160,8 @@ func (v *validator) config() {
 		v.add("", RuleConfig, "limits.max_in_flight: must be positive")
 	}
 	for _, e := range c.Endpoints {
+		v.mcpKey(e)
+		v.bodyLimit(e)
 		if e.Action == ActionRead || e.Action == ActionStatus || e.NATS != nil {
 			continue // none takes a body: readEndpoint, statusEndpoint or natsEndpoint reports one
 		}
@@ -168,6 +170,28 @@ func (v *validator) config() {
 		default:
 			v.add(e.Path, RuleConfig, "body: %q is not required, optional or none", e.Body)
 		}
+	}
+}
+
+// MaxEndpointBodyBytes is the largest max_body_bytes of an endpoint: a line
+// of decree's socket, which carries the body as a JSON string, holds no
+// more than 16 MiB.
+const MaxEndpointBodyBytes = 16 << 20
+
+// bodyLimit checks an endpoint's own max_body_bytes.
+func (v *validator) bodyLimit(e Endpoint) {
+	if e.MaxBodyBytes == nil {
+		return
+	}
+	switch n := *e.MaxBodyBytes; {
+	case e.NATS != nil:
+		v.add(e.Name(), RuleConfig, "max_body_bytes is not allowed with nats, whose server's max_payload is the limit")
+	case e.Action == ActionRead || e.Action == ActionStatus:
+		v.add(e.Path, RuleConfig, "max_body_bytes is not allowed with action: %s, which takes no body", e.Action)
+	case n <= 0:
+		v.add(e.Path, RuleConfig, "max_body_bytes: must be positive")
+	case n > MaxEndpointBodyBytes:
+		v.add(e.Path, RuleConfig, "max_body_bytes: must be at most %d, the longest line decree's socket takes", MaxEndpointBodyBytes)
 	}
 }
 
@@ -614,12 +638,17 @@ func machineNameProblem(name string) string {
 	return ""
 }
 
-type dataSpec struct {
+// DataSpec is one entry of a machine's data.
+type DataSpec struct {
+	// Type is string, int, number or bool.
 	Type string `yaml:"type"`
+	// Description says what the entry is for; "" when it has none.
+	Description string `yaml:"description"`
 }
 
 type machineData struct {
-	Data map[string]dataSpec
+	Description string
+	Data        map[string]DataSpec
 	// rule and err are set when the machine cannot be used.
 	rule, err string
 }
@@ -639,12 +668,31 @@ func loadMachine(projectDir, name string) *machineData {
 		return &machineData{rule: RuleMachine, err: fmt.Sprintf("machine %s: %v", name, err)}
 	}
 	var doc struct {
-		Data map[string]dataSpec `yaml:"data"`
+		Description string              `yaml:"description"`
+		Data        map[string]DataSpec `yaml:"data"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		return &machineData{rule: RuleParams, err: fmt.Sprintf("machine %s: cannot read its data: %v", name, err)}
 	}
-	return &machineData{Data: doc.Data}
+	return &machineData{Description: strings.TrimSpace(doc.Description), Data: doc.Data}
+}
+
+// Machine is what a machine.yml says of its machine, for a caller that
+// describes it.
+type Machine struct {
+	// Description is the machine's description; "" when it has none.
+	Description string
+	// Data are the entries of the machine's data.
+	Data map[string]DataSpec
+}
+
+// LoadMachine reads a machine's machine.yml in the project.
+func LoadMachine(projectDir, machine string) (*Machine, error) {
+	md := loadMachine(projectDir, machine)
+	if md.err != "" {
+		return nil, errors.New(md.err)
+	}
+	return &Machine{Description: md.Description, Data: md.Data}, nil
 }
 
 // MachineTypes returns the type of each entry of a machine's data, as its

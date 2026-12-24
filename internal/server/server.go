@@ -33,8 +33,9 @@ type Server struct {
 	decree string
 	// projectDir is where decree runs.
 	projectDir string
-	// maxBody is limits.max_body_bytes.
-	maxBody int64
+	// maxBody is limits.max_body_bytes, and mcpMaxBody the largest body or
+	// note an MCP tool takes, which bounds a request to the MCP endpoint.
+	maxBody, mcpMaxBody int64
 	// opts are what the environment set at startup; a reload keeps them.
 	opts Options
 	// openapi is the document GET /openapi.json serves, when it is on.
@@ -260,6 +261,12 @@ func (s *Server) handleMCP(c *config.Config) error {
 			s.serveMCP(w, r)
 		}); err != nil {
 			return fmt.Errorf("mcp %s: %w", c.MCP.Path, err)
+		}
+	}
+	s.mcpMaxBody = s.maxBody // a reply tool's note
+	for _, e := range c.MCPEndpoints() {
+		if e.Action == config.ActionEmit {
+			s.mcpMaxBody = max(s.mcpMaxBody, e.BodyLimit(c))
 		}
 	}
 	st, err := newMCPState(c, s)

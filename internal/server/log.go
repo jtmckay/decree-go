@@ -79,7 +79,7 @@ func traceID(traceparent string) string {
 // LogRoutes writes one startup record per route: its method, its pattern,
 // its action and, for an emit or read endpoint, its machine; then
 // /healthz and, when it is on, /openapi.json, with reserved=true (SPEC.md
-// §9).
+// §9). It warns when MCP is served and no endpoint is a tool of it.
 func (s *Server) LogRoutes() {
 	for _, e := range s.endpoints {
 		if e.action == config.ActionRead {
@@ -98,6 +98,9 @@ func (s *Server) LogRoutes() {
 	}
 	for _, p := range s.reserved {
 		s.Logger.Info("route", "method", http.MethodGet, "route", p, "reserved", true)
+	}
+	if st := s.mcpState; st != nil && len(st.emits)+len(st.reads) == 0 {
+		s.Logger.Warn("no endpoint sets mcp: true, so MCP offers no emit or read tool", "route", s.mcpRoute)
 	}
 }
 

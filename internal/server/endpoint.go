@@ -25,14 +25,19 @@ type endpoint struct {
 	secret []byte
 	params []pathParam
 	body   string
+	// maxBody is the largest body it takes, in bytes.
+	maxBody int64
 	// action is config.ActionEmit, config.ActionReply or
 	// config.ActionRead.
 	action string
-	// machine and message are what an emit endpoint queues; types are
-	// the types of the machine's data, which each param is converted to.
+	// machine and message are what an emit endpoint queues; data are the
+	// entries of the machine's data, whose types each param is converted to.
 	machine string
 	message []messageParam
-	types   map[string]string
+	data    map[string]config.DataSpec
+	// machineDescription is what the machine.yml of an emit or read
+	// endpoint's machine says it does, for its MCP tool.
+	machineDescription string
 	// to and event are what a reply endpoint replies, each possibly
 	// holding placeholders.
 	to, event string
@@ -63,10 +68,11 @@ func newEndpoint(c *config.Config, ce config.Endpoint) (*endpoint, error) {
 		return nil, fmt.Errorf("secret %s is not set or shorter than %d characters", env, config.MinSecretLen)
 	}
 	e := &endpoint{
-		route:  ce.Path,
-		secret: []byte(secret),
-		body:   ce.Body,
-		action: ce.Action,
+		route:   ce.Path,
+		secret:  []byte(secret),
+		body:    ce.Body,
+		maxBody: ce.BodyLimit(c),
+		action:  ce.Action,
 	}
 	for _, name := range config.PathParams(ce.Path) {
 		re, err := regexp.Compile(`^(?:` + ce.ParamPattern(name) + `)$`)
@@ -87,6 +93,11 @@ func newEndpoint(c *config.Config, ce config.Endpoint) (*endpoint, error) {
 			return nil, errors.New("action: read without read")
 		}
 		e.machine = ce.Read.Machine
+		md, err := config.LoadMachine(c.ProjectDir, e.machine)
+		if err != nil {
+			return nil, err
+		}
+		e.machineDescription = md.Description
 		e.stateDir = config.StateDir(c.ProjectDir, ce.Read.Machine)
 		e.readPath = ce.Read.Path
 		return e, nil
@@ -104,11 +115,11 @@ func newEndpoint(c *config.Config, ce config.Endpoint) (*endpoint, error) {
 		return nil, fmt.Errorf("unknown action %q", ce.Action)
 	}
 	e.machine = ce.Message.Machine
-	types, err := config.MachineTypes(c.ProjectDir, e.machine)
+	md, err := config.LoadMachine(c.ProjectDir, e.machine)
 	if err != nil {
 		return nil, err
 	}
-	e.types = types
+	e.data, e.machineDescription = md.Data, md.Description
 	for _, p := range ce.Message.Params {
 		text, template, err := config.ParamText(p.Value)
 		if err != nil {
@@ -148,7 +159,7 @@ func (s *Server) serveEndpoint(w http.ResponseWriter, r *http.Request, e *endpoi
 		return
 	}
 
-	body, status, msg := s.readBody(w, r, e.body)
+	body, status, msg := s.readBody(w, r, e)
 	if status != 0 {
 		writeError(w, status, msg)
 		return
@@ -198,7 +209,7 @@ func (e *endpoint) messageParams(values map[string]string) (map[string]any, stri
 		if p.template {
 			text = config.Substitute(text, values)
 		}
-		typ := e.types[p.key]
+		typ := e.data[p.key].Type
 		v, ok := config.ConvertParam(typ, text)
 		if !ok {
 			return nil, fmt.Sprintf("param %s must be of type %s", p.key, typ)
@@ -247,12 +258,12 @@ func (e *endpoint) pathValues(r *http.Request) (map[string]string, string) {
 // readBody is SPEC.md §4 step 5, but for the trailing newline a message
 // body gets: the body as sent, checked against the endpoint's rule. On
 // failure it returns the status and message of the response.
-func (s *Server) readBody(w http.ResponseWriter, r *http.Request, rule string) ([]byte, int, string) {
-	body, status, msg := s.readCapped(w, r)
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request, e *endpoint) ([]byte, int, string) {
+	body, status, msg := readCapped(w, r, e.maxBody)
 	if status != 0 {
 		return nil, status, msg
 	}
-	switch rule {
+	switch e.body {
 	case config.BodyRequired:
 		if strings.TrimSpace(string(body)) == "" {
 			return nil, http.StatusBadRequest, "a body is required"
@@ -265,14 +276,14 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request, rule string) (
 	return body, 0, ""
 }
 
-// readCapped reads the body, at most max_body_bytes. On failure it returns
-// the status and message of the response.
-func (s *Server) readCapped(w http.ResponseWriter, r *http.Request) ([]byte, int, string) {
-	tooLarge := fmt.Sprintf("the body is larger than %d bytes", s.maxBody)
-	if r.ContentLength > s.maxBody {
+// readCapped reads the body, at most limit bytes. On failure it returns the
+// status and message of the response.
+func readCapped(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, int, string) {
+	tooLarge := fmt.Sprintf("the body is larger than %d bytes", limit)
+	if r.ContentLength > limit {
 		return nil, http.StatusRequestEntityTooLarge, tooLarge
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBody))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {

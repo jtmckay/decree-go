@@ -62,7 +62,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 262144,
-          "description": "The largest request body, in bytes. A larger one is a 413."
+          "description": "The largest request body, in bytes, of an endpoint without its own `max_body_bytes`, and the largest note of an MCP reply. A larger one is a 413."
         },
         "rate_window": {
           "$ref": "#/$defs/duration",
@@ -168,7 +168,7 @@
     "mcp": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Serves the Model Context Protocol, over the Streamable HTTP transport, at `path` on decree-go's HTTP server (SPEC.md §17): one tool per HTTP emit endpoint, `run_status`, a `reply_<machine>` tool per entry of `reply_machines`, the files of .decree/attention/ and each run's status as resources. Behind its own bearer secret and the same rate budgets as every endpoint. `mcp: {}` serves it with the defaults. Adding or removing the block takes effect only on restart, with a warning.",
+      "description": "Serves the Model Context Protocol, over the Streamable HTTP transport, at `path` on decree-go's HTTP server (SPEC.md §17): one tool per HTTP emit or read endpoint that sets `mcp: true`, `run_status`, a `reply_<machine>` tool per entry of `reply_machines`, the files of .decree/attention/ and each run's status as resources. Behind its own bearer secret and the same rate budgets as every endpoint. `mcp: {}` serves it with the defaults. Adding or removing the block takes effect only on restart, with a warning.",
       "properties": {
         "path": {
           "type": "string",
@@ -179,7 +179,7 @@
         "secret_env": {
           "$ref": "#/$defs/envName",
           "default": "DECREE_GO_MCP_SECRET",
-          "description": "The environment variable holding the MCP endpoint's bearer secret, at least 32 characters. Give it its own: it reaches every emit endpoint's machine."
+          "description": "The environment variable holding the MCP endpoint's bearer secret, at least 32 characters. Give it its own: it reaches the machine of every endpoint offered as a tool."
         },
         "reply_machines": {
           "type": "array",
@@ -302,6 +302,17 @@
             "none"
           ],
           "description": "`required` (the default for emit): a blank body is a 400. `optional` (the default for reply): an empty body is allowed. `none`: any body is a 400. A body must be UTF-8. An emit endpoint's body reaches decree as the message body, never read as frontmatter; a reply endpoint's is the note, passed unchanged."
+        },
+        "max_body_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777216,
+          "description": "The largest body this endpoint takes, in bytes, in place of `limits.max_body_bytes`: larger or smaller. A larger body is a 413. At most 16 MiB, the longest line decree's socket takes; the body's JSON, escapes included, must fit it too. For emit and reply over HTTP, and the emit endpoint's MCP tool; not with `nats`."
+        },
+        "mcp": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether an emit or read endpoint is a tool of the MCP endpoint (SPEC.md §17). By default it is not, whatever its `secret_env`. Anyone holding the MCP secret can use an endpoint that sets `mcp: true`, even one that has its own secret. Not with action: reply (see `mcp.reply_machines`), action: status (MCP always offers `run_status`) or `nats`."
         },
         "message": {
           "type": "object",
@@ -473,6 +484,16 @@
             {
               "required": [
                 "status"
+              ]
+            },
+            {
+              "required": [
+                "max_body_bytes"
+              ]
+            },
+            {
+              "required": [
+                "mcp"
               ]
             }
           ]
@@ -696,6 +717,11 @@
                   "required": [
                     "status"
                   ]
+                },
+                {
+                  "required": [
+                    "mcp"
+                  ]
                 }
               ]
             }
@@ -731,6 +757,11 @@
                   "required": [
                     "status"
                   ]
+                },
+                {
+                  "required": [
+                    "max_body_bytes"
+                  ]
                 }
               ]
             }
@@ -765,6 +796,16 @@
                 {
                   "required": [
                     "body"
+                  ]
+                },
+                {
+                  "required": [
+                    "max_body_bytes"
+                  ]
+                },
+                {
+                  "required": [
+                    "mcp"
                   ]
                 }
               ]

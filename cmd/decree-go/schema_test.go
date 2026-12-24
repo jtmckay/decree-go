@@ -99,6 +99,8 @@ func TestSchemaRejects(t *testing.T) {
 		"endpoints: [{ path: '/runs/{id}', action: status, secret_env: R, patterns: { id: '[0-9a-f.TZ-]+' }, status: { run: '{{id}}' } }]\n",
 		natsBlock + "endpoints: [{ nats: { subject: decree.runs.get }, action: status }]\n",
 		natsBlock + "endpoints: [{ nats: { subject: decree.read.leases }, action: read, read: { machine: m, path: status/leases } }]\n",
+		"endpoints: [{ path: /a, max_body_bytes: 1048576, mcp: false, message: { machine: m } }]\n",
+		"endpoints: [{ path: /r, action: read, secret_env: R, mcp: true, read: { machine: m } }]\n",
 	} {
 		if err := s.Validate(yamlInstance(t, src)); err != nil {
 			t.Fatalf("valid config rejected: %v\n%s", err, src)
@@ -171,6 +173,14 @@ func TestSchemaRejects(t *testing.T) {
 		"nats read dead letter":    natsBlock + "endpoints: [{ action: read, nats: { subject: o, dead_letter: d }, read: { machine: m } }]\n",
 		"nats emit no stream":      natsBlock + "endpoints: [{ nats: { subject: o }, message: { machine: m } }]\n",
 		"nats reply no consumer":   natsBlock + "endpoints: [{ action: reply, nats: { stream: S, subject: o } }]\n",
+		"zero endpoint limit":      "endpoints: [{ path: /a, max_body_bytes: 0, message: { machine: m } }]\n",
+		"huge endpoint limit":      "endpoints: [{ path: /a, max_body_bytes: 16777217, message: { machine: m } }]\n",
+		"read limit":               "endpoints: [{ path: /a, action: read, max_body_bytes: 9, read: { machine: m } }]\n",
+		"nats limit":               natsBlock + "endpoints: [{ max_body_bytes: 9, nats: { stream: S, consumer: c, subject: o }, message: { machine: m } }]\n",
+		"mcp not a boolean":        "endpoints: [{ path: /a, mcp: opt-in, message: { machine: m } }]\n",
+		"reply mcp":                "endpoints: [{ path: /a, action: reply, mcp: true, reply: { to: r, event: e } }]\n",
+		"status mcp":               "endpoints: [{ path: /a, action: status, mcp: false, status: { run: x } }]\n",
+		"nats mcp":                 natsBlock + "endpoints: [{ mcp: true, nats: { stream: S, consumer: c, subject: o }, message: { machine: m } }]\n",
 		"nats wildcard deadletter": natsBlock + "endpoints: [{ nats: { stream: S, consumer: c, subject: o, dead_letter: 'd.*' }, message: { machine: m } }]\n",
 	} {
 		if err := s.Validate(yamlInstance(t, src)); err == nil {

@@ -83,11 +83,18 @@ endpoints:
 #     action: read
 #     read: { machine: gpu_lease, path: status/leases }
 
-# An agent over MCP (SPEC.md §17): a tool per emit endpoint above,
-# run_status, and decree://runs/<id> to subscribe to, on its own secret,
-# DECREE_GO_MCP_SECRET. Add the top-level block
+# An agent over MCP (SPEC.md §17): run_status, decree://runs/<id> to
+# subscribe to, and a tool per emit or read endpoint you offer, on its own
+# secret, DECREE_GO_MCP_SECRET. Add the top-level block
 #
 # mcp: {}
+#
+# and to each endpoint an agent may use (none is offered by default):
+#
+#     mcp: true
+#
+# Whoever holds the MCP secret can then use it, even one with its own
+# secret_env.
 #
 # and, only to let a model answer runs of a machine waiting in a reply
 # state (often a person's approval), name it:

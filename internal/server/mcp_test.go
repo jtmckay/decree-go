@@ -22,14 +22,16 @@ import (
 	"github.com/jtmckay/decree-go/internal/decreetest"
 )
 
-// mcpConfig has two emit endpoints, a reply endpoint (which is no tool),
+// mcpConfig has two emit endpoints offered as tools, a reply endpoint (which is no tool),
 // and the MCP endpoint answering runs of review.
 const mcpConfig = `daemon: { enabled: false }
 mcp: { reply_machines: [review] }
 endpoints:
   - path: /notify
+    mcp: true
     message: { machine: notify }
   - path: /flags/{count}/{loud}
+    mcp: true
     body: optional
     message:
       machine: flags
@@ -322,6 +324,7 @@ func TestMCPAcceptanceEmit(t *testing.T) {
 // pattern, the body rule and size, and the conversion apply as for HTTP.
 func TestMCPEmitHTTPRules(t *testing.T) {
 	cfg := strings.Replace(mcpConfig, "daemon: { enabled: false }", "daemon: { enabled: false }\nlimits: { max_body_bytes: 8 }", 1) + `  - path: /comfy/{type}
+    mcp: true
     patterns: { type: "[a-z]+" }
     body: none
     message: { machine: comfy_image, params: { workflow: "{{type}}" } }
@@ -680,6 +683,7 @@ func TestMCPReload(t *testing.T) {
 		ToolListChangedHandler: func(context.Context, *mcp.ToolListChangedRequest) { changed <- struct{}{} },
 	})
 	next := strings.Replace(mcpConfig, "mcp: { reply_machines: [review] }", "mcp: { path: /agents, reply_machines: [] }", 1) + `  - path: /extra
+    mcp: true
     body: optional
     message: { machine: flags }
 `
@@ -736,5 +740,204 @@ func TestMCPToolCallLogged(t *testing.T) {
 		if strings.Contains(logs, s) {
 			t.Errorf("%q was logged", s)
 		}
+	}
+}
+
+// mcpToolsConfig offers endpoints every way: a limit of its own, own
+// secrets, with and without mcp: true, and read endpoints.
+const mcpToolsConfig = `daemon: { enabled: false }
+mcp: { reply_machines: [review] }
+limits: { max_body_bytes: 8 }
+endpoints:
+  - path: /notify
+    mcp: true
+    message: { machine: notify }
+  - path: /big
+    mcp: true
+    max_body_bytes: 200000
+    message: { machine: notify }
+  - path: /hidden # none is offered by default
+    message: { machine: notify }
+  - path: /own
+    secret_env: COMFY_SECRET
+    message: { machine: notify }
+  - path: /own/offered
+    secret_env: COMFY_SECRET
+    mcp: true
+    message: { machine: notify }
+  - path: /leases
+    mcp: true
+    action: read
+    read: { machine: gpu_lease, path: status/leases }
+  - path: /lease/{id}
+    mcp: true
+    action: read
+    patterns: { id: "[a-z.]+" }
+    read: { machine: gpu_lease, path: "status/leases/{{id}}.json" }
+  - path: /private
+    action: read
+    secret_env: DECREE_GO_READ_SECRET
+    read: { machine: gpu_lease }
+`
+
+// TestMCPOfferedEndpoints: only mcp: true offers an endpoint, whatever its
+// secret; the others still serve over HTTP. The MCP secret alone calls one
+// with its own secret.
+func TestMCPOfferedEndpoints(t *testing.T) {
+	e := newMCPEnv(t, mcpToolsConfig)
+	cs := e.connect(t, nil)
+	tools := listTools(t, cs)
+	if res := call(t, cs, "own_offered", map[string]any{"body": "x"}); res.IsError {
+		t.Errorf("own_offered: %s", text(res))
+	}
+	want := []string{"big", "lease__id", "leases", "notify", "own_offered", "reply_review", "run_status"}
+	if got := toolNames(tools); !slices.Equal(got, want) {
+		t.Errorf("tools %v, want %v", got, want)
+	}
+	if a := tools["leases"].Annotations; a == nil || !a.ReadOnlyHint {
+		t.Error("a read tool is not marked read-only")
+	}
+	if got := liveDo(t, e.live, req{path: "/hidden", bearer: secret, body: "x"}); got != http.StatusAccepted {
+		t.Errorf("POST /hidden: %d, want 202", got)
+	}
+}
+
+// TestMaxBodyBytesPerEndpoint: an endpoint's max_body_bytes replaces the
+// global one, over HTTP and MCP; the others keep the global one.
+func TestMaxBodyBytesPerEndpoint(t *testing.T) {
+	e := newMCPEnv(t, mcpToolsConfig)
+	cs := e.connect(t, nil)
+	// Escaped, it is six times as long: the MCP request cap allows it.
+	big := strings.Repeat("\x01", 200000)
+	for _, c := range []struct {
+		path, body string
+		status     int
+	}{
+		{"/big", big, 202},
+		{"/big", big + "x", 413},
+		{"/notify", "12345678", 202},
+		{"/notify", "123456789", 413},
+	} {
+		if got := liveDo(t, e.live, req{path: c.path, bearer: secret, body: c.body}); got != c.status {
+			t.Errorf("POST %s with %d bytes: %d, want %d", c.path, len(c.body), got, c.status)
+		}
+		res := call(t, cs, strings.TrimPrefix(c.path, "/"), map[string]any{"body": c.body})
+		if res.IsError != (c.status == 413) {
+			t.Errorf("tool %s with %d bytes: error %v (%s)", c.path, len(c.body), res.IsError, text(res))
+		}
+	}
+}
+
+// TestMCPRead: a read tool answers what its endpoint would serve: a
+// listing whose hrefs it takes, text, base64, and nothing outside.
+func TestMCPRead(t *testing.T) {
+	e := newMCPEnv(t, mcpToolsConfig)
+	state := config.StateDir(e.proj, "gpu_lease")
+	writeState(t, state, "status/leases/a.json", `{"holder":"a"}`)
+	writeState(t, state, "status/leases/.hidden", "secret")
+	writeState(t, state, "status/leases/old/b.bin", "\xff\x00")
+	writeState(t, state, "status/leases/huge.log", strings.Repeat("x", maxReadToolBytes+1))
+	writeState(t, state, "outside.json", "outside")
+	cs := e.connect(t, nil)
+
+	items, _ := structured(t, call(t, cs, "leases", nil))["items"].([]any)
+	var hrefs []string
+	for _, it := range items {
+		hrefs = append(hrefs, it.(map[string]any)["href"].(string))
+	}
+	if want := []string{"a.json", "huge.log", "old/"}; !slices.Equal(hrefs, want) {
+		t.Fatalf("hrefs %v, want %v", hrefs, want)
+	}
+	got := structured(t, call(t, cs, "leases", map[string]any{"path": "a.json"}))
+	if got["text"] != `{"holder":"a"}` || got["content_type"] != "application/json" || got["path"] != "a.json" {
+		t.Errorf("a.json: %v", got)
+	}
+	items, _ = structured(t, call(t, cs, "leases", map[string]any{"path": "old/"}))["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["href"] != "old/b.bin" {
+		t.Errorf("old/: %v", items)
+	}
+	got = structured(t, call(t, cs, "leases", map[string]any{"path": "old/b.bin"}))
+	if _, isText := got["text"]; isText || got["base64"] != "/wA=" {
+		t.Errorf("b.bin: %v", got)
+	}
+	if got := structured(t, call(t, cs, "lease__id", map[string]any{"id": "a"})); got["text"] != `{"holder":"a"}` {
+		t.Errorf("lease a: %v", got)
+	}
+
+	missing := toolErr(t, call(t, cs, "lease__id", map[string]any{"id": "z"}), MCPCodeRefused)
+	if strings.Contains(missing, "do not call again") || !strings.Contains(missing, "later") {
+		t.Errorf("a missing file: %q; the machine may write it later", missing)
+	}
+	for tool, args := range map[string]map[string]any{
+		"leases":    {"path": "../../outside.json"},
+		"lease__id": {"id": ".hidden"},
+	} {
+		if msg := toolErr(t, call(t, cs, tool, args), MCPCodeRefused); strings.Contains(msg, "secret") {
+			t.Errorf("%s %v: %s", tool, args, msg)
+		}
+	}
+	toolErr(t, call(t, cs, "leases", map[string]any{"path": "huge.log"}), MCPCodeRefused)
+	if strings.Contains(e.logs.String(), "a.json") {
+		t.Error("a file name was logged")
+	}
+}
+
+// TestMCPDescriptions: tools and parameters are described in the words of
+// machine.yml; an entry of data without a description, as decree 0.6.3
+// has none, falls back to the generic text.
+func TestMCPDescriptions(t *testing.T) {
+	e := newMCPEnv(t, strings.Replace(mcpConfig, "daemon:", "# x\ndaemon:", 1))
+	write(t, config.MachineFile(e.proj, "flags"), strings.NewReplacer(
+		"description: test machine", "description: Raise flags on the mast",
+		"count: { type: int, default: 1 }", "count: { type: int, default: 1, description: How many flags to raise. }",
+		"note:  { type: string, default: x }", "note: { type: string, default: x, description: Shown beside them. }",
+	).Replace(flagMachine))
+	if err := e.live.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	tools := listTools(t, e.connect(t, nil))
+	flags := tools["flags__count___loud"]
+	if !strings.HasPrefix(flags.Description, "Raise flags on the mast. Queue a message") {
+		t.Errorf("description %q", flags.Description)
+	}
+	if d := tools["reply_review"].Description; !strings.HasPrefix(d, "test machine. Reply to a run") {
+		t.Errorf("reply_review's description %q", d)
+	}
+	props, _ := schemaOf(t, flags)["properties"].(map[string]any)
+	desc := func(p string) string { d, _ := props[p].(map[string]any)["description"].(string); return d }
+	if got, want := desc("count"), "How many flags to raise. Fills {{count}} in n {{count}}: Shown beside them."; got != want {
+		t.Errorf("count: %q, want %q", got, want)
+	}
+	if got, want := desc("loud"), "Path parameter {loud}, of type boolean."; got != want {
+		t.Errorf("loud: %q, want %q", got, want)
+	}
+}
+
+// TestMCPNothingOffered: with no endpoint offered, a warning at start says
+// so, and run_status still answers, for a run of any machine.
+func TestMCPNothingOffered(t *testing.T) {
+	const warning = "no endpoint sets mcp: true"
+	e := newMCPEnv(t, strings.ReplaceAll(mcpConfig, "    mcp: true\n", ""))
+	e.srv.LogRoutes()
+	if n := strings.Count(e.logs.String(), warning); n != 1 {
+		t.Errorf("%d warnings, want 1:\n%s", n, e.logs)
+	}
+	cs := e.connect(t, nil)
+	if got := toolNames(listTools(t, cs)); !slices.Equal(got, []string{"reply_review", "run_status"}) {
+		t.Errorf("tools %v", got)
+	}
+	e.stub.SetStatus(t, notifyRun, `{"id":"`+notifyRun+`","machine":"notify"}`)
+	res := call(t, cs, "run_status", map[string]any{"id": notifyRun})
+	if res.IsError || structured(t, res)["machine"] != "notify" {
+		t.Errorf("run_status: %s", text(res))
+	}
+	if msg := toolErr(t, call(t, cs, "run_status", map[string]any{"id": unknownRun}), MCPCodeRefused); !strings.Contains(msg, "no such run") {
+		t.Errorf("an unknown run: %q", msg)
+	}
+
+	offered := newMCPEnv(t, mcpConfig)
+	offered.srv.LogRoutes()
+	if strings.Contains(offered.logs.String(), warning) {
+		t.Error("warned though endpoints are offered")
 	}
 }

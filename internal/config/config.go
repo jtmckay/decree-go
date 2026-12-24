@@ -272,6 +272,12 @@ type Endpoint struct {
 	SecretEnv string            `yaml:"secret_env"`
 	Patterns  map[string]string `yaml:"patterns"`
 	Body      string            `yaml:"body"`
+	// MaxBodyBytes caps this endpoint's body in place of
+	// limits.max_body_bytes; nil when the key is absent.
+	MaxBodyBytes *int64 `yaml:"max_body_bytes"`
+	// MCP is whether an emit or read endpoint is an MCP tool; nil when the
+	// key is absent, which does not offer it (see OfferedOverMCP).
+	MCP *bool `yaml:"mcp"`
 	// Message is what an emit endpoint queues; nil when the key is absent.
 	Message *Message `yaml:"message"`
 	// Reply is what a reply endpoint sends; nil when the key is absent.
@@ -323,6 +329,15 @@ func (e Endpoint) ParamPattern(name string) string {
 		return RunIDPattern
 	}
 	return DefaultParamPattern
+}
+
+// BodyLimit is the largest body the endpoint takes, in bytes: its own
+// max_body_bytes, or limits.max_body_bytes.
+func (e Endpoint) BodyLimit(c *Config) int64 {
+	if e.MaxBodyBytes != nil {
+		return *e.MaxBodyBytes
+	}
+	return c.Limits.MaxBodyBytes
 }
 
 // EffectiveSecretEnv is the endpoint's secret_env, or the top-level one.

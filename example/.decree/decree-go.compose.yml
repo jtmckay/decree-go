@@ -19,7 +19,7 @@ nats:
 
 # An agent's tools on POST/GET/DELETE /mcp, on its own secret,
 # DECREE_GO_MCP_SECRET: notify__title and review (the HTTP emit endpoints
-# below) and run_status. Name review in reply_machines only if a model may
+# below, each with mcp: true) and run_status. Name review in reply_machines only if a model may
 # answer every review: mcp: { reply_machines: [review] }
 mcp: {}
 
@@ -27,6 +27,7 @@ endpoints:
   # HTTP: notify takes one run at a time and lets one message wait (queue: 1):
   # while it is full, a POST is a 503 with Retry-After, and nothing is queued.
   - path: /notify/{title}
+    mcp: true # an MCP tool too; none is by default
     patterns:
       title: "[A-Za-z0-9 _.-]{1,80}"
     message:
@@ -34,6 +35,7 @@ endpoints:
       params: { title: "{{title}}", priority: high }
 
   - path: /review
+    mcp: true
     message: { machine: review }
 
   # NATS: a message on decree.emit.review starts a review. The consumer is

@@ -65,6 +65,7 @@ nats:
 mcp: {} # NATSONLY
 endpoints:
   - path: /keyed # NATSONLY
+    mcp: true # NATSONLY
     body: optional # NATSONLY
     message: { machine: keyed } # NATSONLY
   - nats: { stream: DECREE, consumer: e2e-relay, subject: e2e.relay.* }
