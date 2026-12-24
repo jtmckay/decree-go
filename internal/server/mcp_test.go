@@ -941,3 +941,51 @@ func TestMCPNothingOffered(t *testing.T) {
 		t.Error("warned though endpoints are offered")
 	}
 }
+
+// TestQueuedRun: a message whose run has not started is no unknown run:
+// run_status says it is queued, where, and to check again; a reply waits;
+// and the resource and a status endpoint pass decree's answer on.
+func TestQueuedRun(t *testing.T) {
+	const queued = `{"id":"` + reviewRun + `","machine":"review","status":"queued","state":null,"events":[],"position":3,"held":false}`
+	e := newMCPEnv(t, mcpConfig+`  - path: /runs/{id}
+    action: status
+    status: { run: "{{id}}" }
+`)
+	cs := e.connect(t, nil)
+	e.stub.SetStatus(t, reviewRun, queued)
+	res := call(t, cs, "run_status", map[string]any{"id": reviewRun})
+	if res.IsError {
+		t.Fatalf("run_status: %s", text(res))
+	}
+	if sc := structured(t, res); sc["status"] != "queued" || sc["position"] != 3.0 {
+		t.Errorf("structured %v", sc)
+	}
+	for _, w := range []string{"position 3", "Do not queue it again", "check again later"} {
+		if !strings.Contains(text(res), w) {
+			t.Errorf("run_status lacks %q: %s", w, text(res))
+		}
+	}
+	if strings.Contains(text(res), "attention") {
+		t.Errorf("not held, but: %s", text(res))
+	}
+
+	toolErr(t, call(t, cs, "reply_review", map[string]any{"to": reviewRun, "event": "approve"}), MCPCodeRetryLater)
+	if n := len(e.sock.Requests("reply")); n != 0 {
+		t.Errorf("%d replies reached decree for a queued run", n)
+	}
+	r, err := cs.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: RunURIPrefix + reviewRun})
+	if err != nil || r.Contents[0].Text != queued {
+		t.Errorf("resource: %v %+v", err, r)
+	}
+	if rec := e.do(t, get("/runs/"+reviewRun, secret)); rec.Code != http.StatusOK || rec.Body.String() != queued {
+		t.Errorf("GET /runs: %d %s", rec.Code, rec.Body)
+	}
+
+	e.stub.SetStatus(t, reviewRun, strings.Replace(queued, `"held":false`, `"held":true`, 1))
+	if got := text(call(t, cs, "run_status", map[string]any{"id": reviewRun})); !strings.Contains(got, "decree://attention/") {
+		t.Errorf("held: %s", got)
+	}
+	if msg := toolErr(t, call(t, cs, "run_status", map[string]any{"id": unknownRun}), MCPCodeRefused); !strings.Contains(msg, "no such run; do not call again") {
+		t.Errorf("unknown: %q", msg)
+	}
+}

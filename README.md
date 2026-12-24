@@ -151,7 +151,7 @@ curl -H "Authorization: Bearer $DECREE_GO_READ_SECRET" https://decree.example.co
 
 A script that polls can keep the `ETag` and send it back as `If-None-Match`, to get a `304` until the status changes.
 
-- **`status`** answers one run's status: the JSON `decree status <id> --format json` prints, passed through unchanged, or a 404 when decree has no such run. It is the one request that runs `decree`, read-only, and it needs no daemon:
+- **`status`** answers one run's status: the JSON `decree status <id> --format json` prints, passed through unchanged, or a 404 when decree has no such run. A message whose run has not started yet is `"status": "queued"` with its position (with decree 0.6.3, a 404). It is the one request that runs `decree`, read-only, and it needs no daemon:
 
 ```yaml
   - path: /runs/{id}

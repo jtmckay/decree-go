@@ -158,7 +158,7 @@ func NewMCP(sockPath string) *MCP {
 	})
 	m.srv.AddTool(&mcp.Tool{
 		Name:        config.MCPRunStatusTool,
-		Description: "One run's status: what `decree status <id> --format json` prints, its derived status and its events. Read-only.",
+		Description: "One run's status: what `decree status <id> --format json` prints, its derived status and its events; for a message whose run has not started, status queued and its position. Read-only.",
 		InputSchema: runStatusSchema,
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, m.callRunStatus)
@@ -752,10 +752,24 @@ func (m *MCP) callRunStatus(ctx context.Context, req *mcp.CallToolRequest) (res 
 		m.logger().Error("status failed", "route", st.s.mcpRoute, "tool", config.MCPRunStatusTool, "reason", err.Error())
 		return retryLater(statusFailed + "; try again later"), nil
 	}
-	return &mcp.CallToolResult{
+	res = &mcp.CallToolResult{
 		Content:           []mcp.Content{&mcp.TextContent{Text: string(out)}},
 		StructuredContent: json.RawMessage(out),
-	}, nil
+	}
+	if q, ok := runstatus.QueuedOf(out); ok {
+		res.Content = append(res.Content, &mcp.TextContent{Text: queuedText(q)})
+	}
+	return res, nil
+}
+
+// queuedText tells a model that its message waits, so that it neither
+// takes it for lost nor queues it again.
+func queuedText(q runstatus.Queued) string {
+	s := fmt.Sprintf("Queued at position %d among its machine's messages (1 runs next). It has not started yet", q.Position)
+	if q.Held {
+		s += ", and will not until a person deals with what holds its machine: see decree://attention/"
+	}
+	return s + ". Do not queue it again; check again later with the same id."
 }
 
 // runStatus is `decree status --format json -- <id>`'s output.
@@ -808,6 +822,9 @@ func (m *MCP) callReply(ctx context.Context, req *mcp.CallToolRequest) (res *mcp
 	}
 	if run.Machine != t.machine {
 		return refused(notOurs), nil
+	}
+	if q, ok := runstatus.QueuedOf(out); ok {
+		return retryLater("nothing was sent: the run does not wait for a reply yet. " + queuedText(q)), nil
 	}
 
 	p := decreesock.ReplyParams{To: to, Event: event}

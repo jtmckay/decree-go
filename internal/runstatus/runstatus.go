@@ -21,6 +21,32 @@ const DefaultTimeout = 10 * time.Second
 // ErrNotFound is a run decree does not have.
 var ErrNotFound = errors.New("no such run")
 
+// queuedStatus is the status of a message no run has claimed yet.
+const queuedStatus = "queued"
+
+// Queued is what decree's status says of a message still in inbox/.
+type Queued struct {
+	// Position is its place among its machine's messages; 1 runs next.
+	Position int
+	// Held is whether a file in .decree/attention/ holds its machine, so it
+	// does not run until the file goes.
+	Held bool
+}
+
+// QueuedOf reads a Status answer: ok is whether it is a queued message's
+// rather than a run's.
+func QueuedOf(out []byte) (q Queued, ok bool) {
+	var v struct {
+		Status   string `json:"status"`
+		Position int    `json:"position"`
+		Held     bool   `json:"held"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil || v.Status != queuedStatus {
+		return Queued{}, false
+	}
+	return Queued{Position: v.Position, Held: v.Held}, true
+}
+
 // maxReason bounds the part of decree's stderr an error carries, for the
 // log.
 const maxReason = 200
@@ -37,7 +63,9 @@ type Runner struct {
 
 // Status is `decree status --format json -- <id>`'s stdout: one run's
 // status as decree's schema/v1/cli/status.schema.json describes it,
-// unchanged. An unknown run is ErrNotFound: decree prints nothing on
+// unchanged, or that of a message still queued (QueuedOf). decree 0.6.3
+// has no status for one, and answers it as unknown. An unknown run is
+// ErrNotFound: decree prints nothing on
 // stdout, `error: no run <id> in .decree/runs/` on stderr and exits 1, as
 // that schema documents. Anything else that is not a JSON document on
 // stdout with exit code 0 is an error naming why, for the log.

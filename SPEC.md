@@ -257,6 +257,7 @@ The order is fixed. It is what makes the rate budgets fair ([§6](#6-limits)).
    **Status** (`action: status`). One run's status, read-only, with no daemon and no socket: decree-go runs `decree status --format json -- <run>` in the project, `<run>` being `status.run` with its placeholders substituted (after `--`, so a run id is never read as an option), within 10 s.
 
    - Its stdout, decree's `schema/v1/cli/status.schema.json` for one run (its derived status and its events), is the response body, passed through unchanged, with `Content-Type: application/json` and `Cache-Control: no-cache`. `HEAD` answers the headers alone.
+   - A message still in `inbox/`, whose run has not started, is answered as decree does: `"status": "queued"`, with its `position` among its machine's messages (1 runs next) and whether it is `held`. decree 0.6.3 has no such answer: there it is an unknown run.
    - An unknown run is what that schema documents: nothing on stdout, `error: no run <id> in .decree/runs/` on stderr and exit code 1. That, and only that, is a `404`.
    - Anything else (another exit code or message, stdout that is not one JSON document, no answer within 10 s, or `decree` not starting) is a `500` with `{"error": "could not read the run's status"}`; the reason, decree's first stderr line, is logged with the route, never the run id.
 7. **Respond.** Which response is decided by decree's answer and its error code, never by parsing decree's message text:
@@ -282,7 +283,7 @@ The order is fixed. It is what makes the rate budgets fair ([§6](#6-limits)).
 
    | `status` | Response |
    | --- | --- |
-   | a run decree has | 200 with `decree status <id> --format json`'s output, unchanged |
+   | a run decree has, or a message still queued | 200 with `decree status <id> --format json`'s output, unchanged |
    | a parameter outside its pattern | 400 |
    | no such run | 404 `{"error": "no such run"}`, spent from the authenticated budget, as for `read` |
    | `decree status` failed or did not answer | 500 with `{"error": "could not read the run's status"}`; the reason is logged, not returned |
@@ -808,12 +809,12 @@ Every tool answers a result whose text is JSON and whose `structuredContent` is 
 - **Result, a directory:** the §14 listing. Its `path` is the call's, and each entry's `href` the `path` that reads it, absent for an endpoint with path parameters.
 - **A file that is not there** is a `-32602`, `not found`, whose text says the machine may write it later. A failure to read is a `-32001`, its reason logged without the file's name.
 
-**`run_status { id }`**, always offered, needing no `status` endpoint: one run's status, what `decree status --format json -- <id>` prints, unchanged, as a `status` endpoint answers it ([§4](#4-handling-a-request)). `id` matches `[A-Za-z0-9._-]{1,128}`. An unknown run is a `-32602` tool error, `no such run`; a failure a `-32001`, its reason logged.
+**`run_status { id }`**, always offered, needing no `status` endpoint: one run's status, what `decree status --format json -- <id>` prints, unchanged, as a `status` endpoint answers it ([§4](#4-handling-a-request)). `id` matches `[A-Za-z0-9._-]{1,128}`. A message still queued has a second text after the JSON: that it is queued, its position, whether a person must act first, not to queue it again, and to check again later. An unknown run is a `-32602` tool error, `no such run`; a failure a `-32001`, its reason logged.
 
 **`reply_<machine> { to, event, note? }`**, one for each machine in `mcp.reply_machines`, and none by default. A `reply` state is often a person's approval, and nothing in decree stops a model from answering it: **this list is the only guard**, and each tool answers only runs of its machine.
 
 - `to` is a run id (`^[0-9]{8}T[0-9]{6}\.[0-9]{6}Z-[0-9a-f]{6}$`), never a wait id: decree's socket `reply` to a run id answers its current wait, and `decree status` takes a run id only.
-- **Before the socket's `reply`,** decree-go runs `decree status --format json -- <to>`, read-only, and goes on only when the run's own top-level `machine` is `<machine>`, whether or not it has a parent. An unknown run and a run of another machine are the same `-32602` tool error, `<to> is not a run of machine <machine>`, so one tool tells nothing of another machine's runs; nothing is sent. A failure to run `decree` is a `-32001`, its reason logged.
+- **Before the socket's `reply`,** decree-go runs `decree status --format json -- <to>`, read-only, and goes on only when the run's own top-level `machine` is `<machine>`, whether or not it has a parent. An unknown run and a run of another machine are the same `-32602` tool error, `<to> is not a run of machine <machine>`, so one tool tells nothing of another machine's runs; nothing is sent. A run of `<machine>` still queued is a `-32001`: it does not wait for a reply yet. A failure to run `decree` is a `-32001`, its reason logged.
 - `event` and `note` go to the socket's `reply` unchanged (an empty note sends none); decree validates them, and its `-32602` (not waiting, an event it does not accept, already replied) is a `-32602` tool error with decree's message. A reply takes no credit.
 - **Result:** `{ "id", "to", "event" }`.
 
