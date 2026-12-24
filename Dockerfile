@@ -18,9 +18,9 @@
 # decree-go is connected to it.
 #
 #   docker build -t decree-go .
-#   docker build --build-arg DECREE_TAG=v0.6.3 --build-arg VERSION=v1.0.0 -t decree-go .
+#   docker build --build-arg DECREE_TAG=v0.6.4 --build-arg VERSION=v1.0.0 -t decree-go .
 
-ARG DECREE_TAG=v0.6.3
+ARG DECREE_TAG=v0.6.4
 
 FROM golang:1.26-bookworm AS build
 ARG DECREE_TAG

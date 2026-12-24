@@ -16,7 +16,7 @@ The project was called decree-go-rest until NATS and MCP front doors joined HTTP
 
 ## Quick start
 
-decree-go needs **decree 0.6.3 or newer**, the first whose daemon serves `.decree/daemon.sock`; the images below ship `v0.6.3`.
+decree-go needs **decree 0.6.3 or newer**, the first whose daemon serves `.decree/daemon.sock`; the images below ship `v0.6.4`. A status for queued runs, descriptions of params, and stopping when another daemon owns the project need 0.6.4.
 
 [`example/compose.yml`](example/compose.yml) runs the whole path in three containers: `nats` (JetStream, with the stream `DECREE`), `decree` (`decree install && decree daemon`, which runs your machines' scripts) and `decree-go` (HTTP, NATS and MCP, and every run event published to NATS). In a [decree](https://github.com/jtmckay/decree) project (setting one up is covered there), from a checkout of this repository:
 
@@ -400,7 +400,7 @@ The image runs `decree-go -config /project/.decree/decree-go.yml`; arguments are
 **The daemon runs in its own container.** The image sets `DECREE_GO_DAEMON=false`: `decree daemon` runs your machines' scripts, which need their own tools and the project read-write, so it does not belong in the container that takes requests. [`example/compose.yml`](example/compose.yml) runs three:
 
 - **`nats`**, built from [`example/nats/`](example/nats): `nats-server` with JetStream, and the stream `DECREE` ([`stream.json`](example/nats/stream.json)), created at start when missing, since decree-go creates none. Its port is on `127.0.0.1` only, and it has no auth: give a production server users with the permissions [above](#nats-ingress).
-- **`decree`**, built from [`example/daemon/Dockerfile`](example/daemon/Dockerfile): Ubuntu with decree `v0.6.3` and nothing your scripts need yet, which is yours to fill in. It runs `decree install && decree daemon`, serves the socket, mounts the whole project read-write and publishes no port.
+- **`decree`**, built from [`example/daemon/Dockerfile`](example/daemon/Dockerfile): Ubuntu with decree `v0.6.4` and nothing your scripts need yet, which is yours to fill in. It runs `decree install && decree daemon`, serves the socket, mounts the whole project read-write and publishes no port.
 - **`decree-go`**, this image, on [`.decree/decree-go.compose.yml`](example/.decree/decree-go.compose.yml) once `nats` is healthy, with `.decree/` read-only (a `read` endpoint needs nothing more), the secrets from a mode `600` `.env`, and the port on `127.0.0.1`.
 
 `decree` and `decree-go` run as `1000:1000` and share `.decree/`. Copy `compose.yml`, `daemon/` and `nats/` to your project, and [`example/.decree/decree-go.compose.yml`](example/.decree/decree-go.compose.yml) into its `.decree/`, with the example machines in [`example/.decree/machines/`](example/.decree/machines) or your own.
@@ -433,7 +433,7 @@ The config's directory is mounted, not the file, so editing `.decree/decree-go.y
 
 ### Building the image
 
-`docker build -t decree-go .` builds the same image from a checkout. `DECREE_TAG` picks the decree release whose `install.sh` and binary the image installs (default `v0.6.3`) and `VERSION` sets what `-version` prints. [`.github/workflows/docker.yml`](.github/workflows/docker.yml) tests, then publishes on every push to `main` and every `v*` tag; tagging a release is `git tag v1.2.3 && git push origin v1.2.3`.
+`docker build -t decree-go .` builds the same image from a checkout. `DECREE_TAG` picks the decree release whose `install.sh` and binary the image installs (default `v0.6.4`) and `VERSION` sets what `-version` prints. [`.github/workflows/docker.yml`](.github/workflows/docker.yml) tests, then publishes on every push to `main` and every `v*` tag; tagging a release is `git tag v1.2.3 && git push origin v1.2.3`.
 
 ### From source
 
